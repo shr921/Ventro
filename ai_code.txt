@@ -1,0 +1,3866 @@
+session context ---->> 
+'use client';
+
+import React, { createContext, useContext, useReducer, useEffect, useCallback } from 'react';
+import { SessionRecord, SessionConfig, Message, HintLevel, Phase, Evaluation, TimeAnalytics, SessionContextValue, InterviewHistoryEntry } from '../types';
+import { HINT_PENALTIES } from '../constants/topics';
+import { generateSessionId } from '../lib/scoring';
+import { saveSession, loadSession, saveConfig, loadConfig, clearAll } from '../lib/storage';
+
+const PHASE_ORDER: Phase[] = ['idle', 'reading', 'interview', 'bug', 'prompt', 'complete'];
+
+function nextPhase(current: Phase): Phase {
+  const idx = PHASE_ORDER.indexOf(current);
+  return PHASE_ORDER[Math.min(idx + 1, PHASE_ORDER.length - 1)];
+}
+
+type Action =
+  | { type: 'INIT_SESSION'; code: string; config: SessionConfig }
+  | { type: 'ADD_MESSAGE'; msg: Message }
+  | { type: 'ADVANCE_PHASE' }
+  | { type: 'APPLY_HINT'; level: HintLevel }
+  | { type: 'FINALISE'; evals: Evaluation[]; analytics: TimeAnalytics }
+  | { type: 'RESTORE'; session: SessionRecord }
+  | { type: 'CLEAR' }
+  | {
+      type: 'UPDATE_INTERVIEW_STATE';
+      payload: {
+        failures?: number;
+        questionsAsked?: number;
+        historyEntry?: InterviewHistoryEntry;
+        phase2QuestionsAsked?: number;
+        phase2CrossQsUsed?: number;
+        phase3CrossQsUsed?: number;
+      };
+    };
+
+interface State { session: SessionRecord | null; config: SessionConfig | null; }
+
+function reducer(state: State, action: Action): State {
+  switch (action.type) {
+    case 'INIT_SESSION': {
+      const session: SessionRecord = {
+        sessionId: generateSessionId(),
+        language: action.config.language,
+        level: action.config.difficulty,
+        topics: action.config.topics,
+        generatedCode: action.code,
+        startTime: Date.now(),
+        endTime: 0,
+        interviewScore: 0,
+        bugScore: 0,
+        promptScore: 0,
+        totalScore: 0,
+        hintPenalty: 0,
+        messages: [],
+        evaluations: [],
+        timeAnalytics: {
+          totalTime: 0, averageResponseTime: 0, fastestResponse: 0, slowestResponse: 0,
+          timePerPhase: {} as TimeAnalytics['timePerPhase'], responseTimes: [],
+        },
+        phase: 'reading',
+        currentQuestionIndex: 0,
+        interviewFailures: 0,
+        interviewQuestionsAsked: 1,
+        interviewHistory: [],
+        phase2QuestionsAsked: 1, // NEW
+        phase2CrossQsUsed: 0,    // NEW
+        phase3CrossQsUsed: 0,    // NEW
+      };
+      return { ...state, session };
+    }
+    case 'ADD_MESSAGE': {
+      if (!state.session) return state;
+      return {
+        ...state,
+        session: {
+          ...state.session,
+          messages: [...state.session.messages, action.msg],
+          currentQuestionIndex: action.msg.role === 'ai' && action.msg.questionIndex !== undefined
+              ? action.msg.questionIndex : state.session.currentQuestionIndex,
+        },
+      };
+    }
+    case 'ADVANCE_PHASE': {
+      if (!state.session) return state;
+      return { ...state, session: { ...state.session, phase: nextPhase(state.session.phase) } };
+    }
+    case 'APPLY_HINT': {
+      if (!state.session) return state;
+      return { ...state, session: { ...state.session, hintPenalty: state.session.hintPenalty + HINT_PENALTIES[action.level] } };
+    }
+    case 'FINALISE': {
+      if (!state.session) return state;
+      const iv = action.evals.find((e) => e.phase === 'interview');
+      const bug = action.evals.find((e) => e.phase === 'bug');
+      const pe = action.evals.find((e) => e.phase === 'prompt');
+      return {
+        ...state,
+        session: {
+          ...state.session, endTime: Date.now(), evaluations: action.evals, timeAnalytics: action.analytics,
+          interviewScore: iv?.finalScore ?? 0, bugScore: bug?.finalScore ?? 0, promptScore: pe?.finalScore ?? 0,
+          totalScore: (iv?.finalScore ?? 0) + (bug?.finalScore ?? 0) + (pe?.finalScore ?? 0), phase: 'complete',
+        },
+      };
+    }
+    case 'RESTORE': return { ...state, session: action.session };
+    case 'CLEAR': return { session: null, config: null };
+    case 'UPDATE_INTERVIEW_STATE': {
+      if (!state.session) return state;
+      const { failures, questionsAsked, historyEntry, phase2QuestionsAsked, phase2CrossQsUsed, phase3CrossQsUsed } = action.payload;
+      return {
+        ...state,
+        session: {
+          ...state.session,
+          interviewFailures: failures !== undefined ? failures : state.session.interviewFailures,
+          interviewQuestionsAsked: questionsAsked !== undefined ? questionsAsked : state.session.interviewQuestionsAsked,
+          interviewHistory: historyEntry ? [...state.session.interviewHistory, historyEntry] : state.session.interviewHistory,
+          phase2QuestionsAsked: phase2QuestionsAsked !== undefined ? phase2QuestionsAsked : state.session.phase2QuestionsAsked,
+          phase2CrossQsUsed: phase2CrossQsUsed !== undefined ? phase2CrossQsUsed : state.session.phase2CrossQsUsed,
+          phase3CrossQsUsed: phase3CrossQsUsed !== undefined ? phase3CrossQsUsed : state.session.phase3CrossQsUsed,
+        },
+      };
+    }
+    default: return state;
+  }
+}
+
+const SessionContext = createContext<SessionContextValue | null>(null);
+
+export function SessionProvider({ children }: { children: React.ReactNode }) {
+  const [state, dispatch] = useReducer(reducer, { session: null, config: null });
+
+  useEffect(() => { const saved = loadSession(); if (saved && saved.phase !== 'complete') dispatch({ type: 'RESTORE', session: saved }); }, []);
+  useEffect(() => { if (state.session) saveSession(state.session); if (state.config) saveConfig(state.config); }, [state]);
+
+  const setConfig = useCallback((c: SessionConfig) => saveConfig(c), []);
+  const initSession = useCallback((code: string) => dispatch({ type: 'INIT_SESSION', code, config: loadConfig<SessionConfig>()! }), []);
+  const addMessage = useCallback((msg: Omit<Message, 'id' | 'timestamp'>) => dispatch({ type: 'ADD_MESSAGE', msg: { ...msg, id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, timestamp: Date.now() } }), []);
+  const advancePhase = useCallback(() => dispatch({ type: 'ADVANCE_PHASE' }), []);
+  const applyHint = useCallback((level: HintLevel) => dispatch({ type: 'APPLY_HINT', level }), []);
+  const finaliseSession = useCallback((evals: Evaluation[], analytics: TimeAnalytics) => dispatch({ type: 'FINALISE', evals, analytics }), []);
+  const clearSession = useCallback(() => { clearAll(); dispatch({ type: 'CLEAR' }); }, []);
+  const updateInterviewState = useCallback((payload: any) => dispatch({ type: 'UPDATE_INTERVIEW_STATE', payload }), []);
+
+  return <SessionContext.Provider value={{ session: state.session, config: state.config, setConfig, initSession, addMessage, advancePhase, applyHint, finaliseSession, clearSession, updateInterviewState }}>{children}</SessionContext.Provider>;
+}
+
+export function useSession(): SessionContextValue {
+  const ctx = useContext(SessionContext);
+  if (!ctx) throw new Error('useSession must be used within <SessionProvider>');
+  return ctx;
+}
+
+
+index.ts ---->>
+// ─────────────────────────────────────────────
+//  Core Domain Types
+// ─────────────────────────────────────────────
+
+export type Language = 'Java' | 'Python' | 'JavaScript' | 'TypeScript' | 'C++' | 'C';
+export type Difficulty = 'Easy' | 'Medium' | 'Hard';
+export type Phase = 'idle' | 'reading' | 'interview' | 'bug' | 'prompt' | 'complete';
+export type HintLevel = 1 | 2 | 3;
+
+// ─────────────────────────────────────────────
+//  Message Model
+// ─────────────────────────────────────────────
+
+export interface Message {
+  id: string;
+  role: 'ai' | 'user' | 'system';
+  content: string;
+  timestamp: number;
+  phase: Phase;
+  questionIndex?: number;
+  isCrossQuestion?: boolean; // NEW: Track if a message was just a clarifying question
+}
+
+// ─────────────────────────────────────────────
+//  Hint Usage
+// ─────────────────────────────────────────────
+
+export interface HintUsage {
+  phase: Phase;
+  level: HintLevel;
+  penalty: number;
+  timestamp: number;
+}
+
+// ─────────────────────────────────────────────
+//  Evaluation Record (per phase)
+// ─────────────────────────────────────────────
+
+export interface Evaluation {
+  phase: 'interview' | 'bug' | 'prompt';
+  rawScore: number;         // 0–10
+  hintPenalty: number;
+  finalScore: number;       // rawScore - hintPenalty
+  strengths: string[];
+  weaknesses: string[];
+  expertAnswer: string;     // ideal answer with reasoning
+  questionScores: QuestionScore[];
+}
+
+export interface QuestionScore {
+  questionIndex: number;
+  question: string;
+  userAnswer: string;
+  score: number;            // per-question points
+  feedback: string;
+}
+
+// ─────────────────────────────────────────────
+//  Time Analytics
+// ─────────────────────────────────────────────
+
+export interface TimeAnalytics {
+  totalTime: number;              // ms
+  averageResponseTime: number;    // ms
+  fastestResponse: number;        // ms
+  slowestResponse: number;        // ms
+  timePerPhase: Record<Phase, number>;
+  responseTimes: number[];        // per-answer ms list
+}
+
+// ─────────────────────────────────────────────
+//  Interview History Model
+// ─────────────────────────────────────────────
+
+export interface InterviewHistoryEntry {
+  questionNumber: number;
+  difficulty: Difficulty;
+  question: string;
+  answer: string;
+  score: number;
+}
+
+// ─────────────────────────────────────────────
+//  Session Record — persisted to localStorage
+// ─────────────────────────────────────────────
+
+export interface SessionRecord {
+  sessionId: string;
+  language: Language;
+  level: Difficulty;
+  topics: string[];
+  generatedCode: string;
+  startTime: number;
+  endTime: number;
+  interviewScore: number;
+  bugScore: number;
+  promptScore: number;
+  totalScore: number;
+  hintPenalty: number;
+  messages: Message[];
+  evaluations: Evaluation[];
+  timeAnalytics: TimeAnalytics;
+  phase: Phase;
+  currentQuestionIndex: number;
+
+  // Adaptive Interview Fields
+  interviewFailures: number;
+  interviewQuestionsAsked: number;
+  interviewHistory: InterviewHistoryEntry[];
+
+  // NEW: Cross-Question & Phase 2 Tracking
+  phase2QuestionsAsked: number;
+  phase2CrossQsUsed: number;
+  phase3CrossQsUsed: number;
+}
+
+// ─────────────────────────────────────────────
+//  Front-Page Selection
+// ─────────────────────────────────────────────
+
+export interface SessionConfig {
+  language: Language;
+  difficulty: Difficulty;
+  topics: string[];
+}
+
+// ─────────────────────────────────────────────
+//  Prompt Engineering Evaluation (PE-01..PE-10)
+// ─────────────────────────────────────────────
+
+export interface PromptEngCriteria {
+  id: string;       // PE-01 … PE-10
+  label: string;
+  score: number;    // 0 or 1
+  feedback: string;
+}
+
+export interface PromptEvaluation {
+  criteria: PromptEngCriteria[];
+  totalScore: number;   // 0–10
+  idealPrompt: string;  // expert prompt with full reasoning
+  strengths: string[];
+  weaknesses: string[];
+}
+
+// ─────────────────────────────────────────────
+//  Context shape
+// ─────────────────────────────────────────────
+
+export interface SessionContextValue {
+  session: SessionRecord | null;
+  config: SessionConfig | null;
+  setConfig: (c: SessionConfig) => void;
+  initSession: (code: string) => void;
+  addMessage: (msg: Omit<Message, 'id' | 'timestamp'>) => void;
+  advancePhase: () => void;
+  applyHint: (level: HintLevel) => void;
+  finaliseSession: (evals: Evaluation[], analytics: TimeAnalytics) => void;
+  clearSession: () => void;
+
+  updateInterviewState: (payload: {
+    failures?: number;
+    questionsAsked?: number;
+    historyEntry?: InterviewHistoryEntry;
+    phase2QuestionsAsked?: number; // NEW
+    phase2CrossQsUsed?: number;    // NEW
+    phase3CrossQsUsed?: number;    // NEW
+  }) => void;
+}
+
+
+topics.ts --->> import { Language } from '../types';
+
+export const TOPICS_BY_LANGUAGE: Record<Language, string[]> = {
+  Java: [
+    'OOP',
+    'Collections',
+    'Exception Handling',
+    'Streams',
+    'Multithreading',
+    'Generics',
+    'Design Patterns',
+    'JDBC',
+    'Lambdas',
+    'SOLID Principles',
+    'Memory Management (GC/Heap-Stack)',
+    'Concurrency Utilities (ExecutorService/CompletableFuture)',
+    'Dependency Injection (Spring Boot)',
+    'Build Tools (Maven/Gradle)',
+  ],
+  Python: [
+    'OOP',
+    'File Handling',
+    'Exception Handling',
+    'Lists',
+    'Dictionaries',
+    'Decorators',
+    'Generators',
+    'Async/Await',
+    'Data Classes',
+    'JSON Handling (json)',
+    'Sets & Tuples',
+    'Comprehensions (list/dict)',
+    'Iterators (iter/next)',
+    '*args / **kwargs',
+    'Context Managers (with)',
+    'Type Hinting (typing)',
+    'Concurrency (threading/multiprocessing)',
+    'Virtual Envs & Packages (pip/poetry)',
+  ],
+  JavaScript: [
+    'Closures',
+    'Promises',
+    'Async/Await',
+    'Prototypes',
+    'Event Loop',
+    'DOM Manipulation',
+    'Error Handling',
+    'Modules',
+    'Functional Programming',
+    'Callbacks & Event Bubbling',
+    'Scope (block/function/global)',
+    'ES6+ Syntax (destructuring/spread)',
+    'Array Methods (map/filter/reduce)',
+    'Fetch API / Axios',
+    'Web Storage (localStorage/cookies)',
+  ],
+  TypeScript: [
+    'Interfaces',
+    'Generics',
+    'Decorators',
+    'Type Guards',
+    'Union Types',
+    'Mapped Types',
+    'Async/Await',
+    'Enums',
+    'Utility Types',
+    'Static Typing (primitives/objects/arrays)',
+    'Type Aliases',
+    'Tuple Types',
+    'Intersection Types',
+    'Type Assertions (as/typeof/instanceof)',
+    'Access Modifiers (public/private/protected)',
+    'Null Safety (?./??)',
+    'tsconfig.json',
+  ],
+  'C++': [
+    'OOP',
+    'Pointers',
+    'Memory Management',
+    'STL',
+    'Templates',
+    'Exception Handling',
+    'Operator Overloading',
+    'Smart Pointers',
+    'Move Semantics',
+    'References',
+    'RAII',
+    'Rule of Three/Five',
+    'Multithreading (thread/mutex/future)',
+  ],
+  C: [
+    'Pointers',
+    'Memory Management',
+    'Structs',
+    'File I/O',
+    'Dynamic Allocation',
+    'Function Pointers',
+    'Bit Manipulation',
+    'Arrays',
+    'Linked Lists',
+    'Unions',
+    'Preprocessor Directives (#include/#define)',
+    'String Handling (string.h)',
+    'Command Line Args (argc/argv)',
+    'Compilation Process (gcc/make)',
+  ],
+};
+
+export const DIFFICULTY_LINE_COUNTS: Record<string, { min: number; max: number }> = {
+  Easy: { min: 20, max: 50 },
+  Medium: { min: 50, max: 100 },
+  Hard: { min: 100, max: 200 },
+};
+
+export const BUG_COUNTS_BY_DIFFICULTY: Record<string, { min: number; max: number }> = {
+  Easy: { min: 1, max: 3 },
+  Medium: { min: 2, max: 5 },
+  Hard: { min: 3, max: 8 },
+};
+
+export const REAL_WORLD_SCENARIOS = [
+  'Banking System',
+  'Hospital Management',
+  'Food Delivery Platform',
+  'Ride Sharing App',
+  'E-commerce System',
+  'Inventory System',
+  'Hotel Booking Platform',
+  'Library Management',
+  'Student Grade Tracker',
+  'Parking Management System',
+];
+
+// ─────────────────────────────────────────────
+//  Case Study Rubric (replaces PROMPT_ENG_CRITERIA / HINT_PENALTIES)
+//  Used by FrontPage preview cards and ScoreCardPage section headers.
+// ─────────────────────────────────────────────
+
+export const CASE_STUDY_RUBRIC = [
+  { id: 'understanding', label: 'Code Understanding', icon: '🧠' },
+  { id: 'bugId', label: 'Bug Identification', icon: '🐛' },
+  { id: 'debugQuality', label: 'Debug Quality', icon: '🛠️' },
+];
+
+// Few-shot style examples fed to generateCaseStudyQuestion's prompt —
+// these define TONE only; the AI must write a fresh scenario referencing
+// the actual bug(s) present in the generated code, never copy these verbatim.
+export const CASE_STUDY_STYLE_EXAMPLES = [
+  'This AI just wrote code for a shopping cart. It works perfectly most of the time, but there is a flaw that allows users to get items for free. Find it.',
+  'This AI built a ticketing system that worked fine in testing with a handful of users, but oversold tickets under heavy real-world load. Find the flaw.',
+  'This AI wrote a banking transfer endpoint. Money sometimes vanishes mid-transfer when the server hiccups. Find the flaw.',
+];
+
+storage.ts --->> /**
+ * lib/storage.ts
+ * Thin wrapper around sessionStorage for session persistence.
+ * PRD §18 – "User Leaves Page → Store session in Session Storage"
+ *
+ * WHY sessionStorage (not localStorage)?
+ * - localStorage  → survives refresh, survives closing tab → data persists across devices/visits ❌
+ * - sessionStorage → lives only while the tab is open → refresh clears it ✅
+ *
+ * This means:
+ * ✅ Weaknesses / strengths accumulate as user answers questions (same tab)
+ * ✅ Refreshing the page starts a completely fresh session
+ * ✅ Opening a new tab starts a completely fresh session
+ */
+
+import { SessionRecord } from '../types';
+
+const SESSION_KEY = 'ai_code_interview_session';
+const CONFIG_KEY  = 'ai_code_interview_config';
+
+// ─────────────────────────────────────────────
+//  Session
+// ─────────────────────────────────────────────
+
+export function saveSession(session: SessionRecord): void {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  } catch {
+    console.warn('sessionStorage write failed – storage may be full.');
+  }
+}
+
+export function loadSession(): SessionRecord | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as SessionRecord;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSession(): void {
+  sessionStorage.removeItem(SESSION_KEY);
+}
+
+// ─────────────────────────────────────────────
+//  Config (language / difficulty / topics)
+// ─────────────────────────────────────────────
+
+export function saveConfig(config: object): void {
+  try {
+    sessionStorage.setItem(CONFIG_KEY, JSON.stringify(config));
+  } catch {
+    console.warn('sessionStorage write failed.');
+  }
+}
+
+export function loadConfig<T>(): T | null {
+  try {
+    const raw = sessionStorage.getItem(CONFIG_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function clearConfig(): void {
+  sessionStorage.removeItem(CONFIG_KEY);
+}
+
+// ─────────────────────────────────────────────
+//  Full clear (end of session)
+// ─────────────────────────────────────────────
+
+export function clearAll(): void {
+  clearSession();
+  clearConfig();
+}
+
+frontpage.tsx ---> 'use client';
+
+/**
+ * components/FrontPage.tsx
+ * PRD §7.1 – Landing page for session configuration.
+ *
+ * Design: Dark, industrial terminal aesthetic.
+ * Color palette: near-black background, electric amber accents, code-green highlights.
+ * Font: JetBrains Mono (display) + Syne (body)
+ */
+
+import { useState, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
+import { Language, Difficulty, SessionConfig } from '../types';
+import { TOPICS_BY_LANGUAGE } from '../constants/topics';
+import { useSession } from '../context/SessionContext';
+import { saveConfig } from '../lib/storage';
+
+const LANGUAGES: Language[] = ['Java', 'Python', 'JavaScript', 'TypeScript', 'C++', 'C'];
+const DIFFICULTIES: Difficulty[] = ['Easy', 'Medium', 'Hard'];
+
+const DIFF_COLORS: Record<Difficulty, string> = {
+  Easy: 'border-emerald-500 text-emerald-400',
+  Medium: 'border-amber-500 text-amber-400',
+  Hard: 'border-red-500 text-red-400',
+};
+
+const DIFF_BG: Record<Difficulty, string> = {
+  Easy: 'bg-emerald-500/20',
+  Medium: 'bg-amber-500/20',
+  Hard: 'bg-red-500/20',
+};
+
+export default function FrontPage() {
+  const router = useRouter();
+  const { setConfig } = useSession();
+
+  const [language, setLanguage] = useState<Language | null>(null);
+  const [difficulty, setDifficulty] = useState<Difficulty | null>(null);
+  const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
+  const [error, setError] = useState('');
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => { setMounted(true); }, []);
+
+  // Reset topics when language changes
+  useEffect(() => {
+    setSelectedTopics([]);
+  }, [language]);
+
+  const availableTopics = language ? TOPICS_BY_LANGUAGE[language] : [];
+
+  const toggleTopic = (topic: string) => {
+    setSelectedTopics((prev) =>
+      prev.includes(topic) ? prev.filter((t) => t !== topic) : [...prev, topic],
+    );
+    setError('');
+  };
+
+  const handleGenerate = () => {
+    if (!language) return setError('Please select a programming language.');
+    if (!difficulty) return setError('Please select a difficulty level.');
+    if (selectedTopics.length === 0)
+      return setError('Please select at least one topic. (PRD §18: empty topic selection is blocked)');
+
+    const config: SessionConfig = { language, difficulty, topics: selectedTopics };
+    setConfig(config);
+    saveConfig(config);
+    router.push('/practice');
+  };
+
+  if (!mounted) return null;
+
+  return (
+    <div
+      className="min-h-screen bg-[#0a0a0b] text-white relative overflow-hidden"
+      style={{ fontFamily: "'Syne', sans-serif" }}
+    >
+      {/* Background grid */}
+      <div
+        className="absolute inset-0 opacity-[0.04]"
+        style={{
+          backgroundImage:
+            'linear-gradient(#f59e0b 1px, transparent 1px), linear-gradient(90deg, #f59e0b 1px, transparent 1px)',
+          backgroundSize: '48px 48px',
+        }}
+      />
+
+      {/* Glow blobs */}
+      <div className="absolute top-[-200px] left-[-200px] w-[600px] h-[600px] rounded-full bg-amber-500/5 blur-[120px] pointer-events-none" />
+      <div className="absolute bottom-[-200px] right-[-200px] w-[500px] h-[500px] rounded-full bg-amber-500/4 blur-[100px] pointer-events-none" />
+
+      {/* Top bar */}
+      <header className="relative z-10 flex items-center justify-between px-8 py-5 border-b border-white/5">
+        <div
+          className="text-amber-400 font-bold tracking-widest text-sm uppercase"
+          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+        >
+          {'>'} AI_CODE_INTERVIEW
+        </div>
+        <div
+          className="text-zinc-600 text-xs"
+          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+        >
+          v1.0.0
+        </div>
+      </header>
+
+      <main className="relative z-10 max-w-3xl mx-auto px-6 py-16">
+        {/* Hero */}
+        <div className="mb-14 text-center">
+          <div
+            className="inline-block text-amber-400/60 text-xs tracking-[0.3em] uppercase mb-4 border border-amber-400/20 px-3 py-1 rounded-sm"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            Assessment Platform
+          </div>
+          <h1
+            className="text-5xl font-black leading-tight mb-4 tracking-tight"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            AI Code{' '}
+            <span className="text-amber-400">Understanding</span>
+            <br />
+            Interview
+          </h1>
+          <p className="text-zinc-400 text-lg max-w-xl mx-auto leading-relaxed">
+            Practice like a real developer — not just how fast you write,
+            but how deeply you <em>understand</em>.
+          </p>
+        </div>
+
+        {/* Config card */}
+        <div className="bg-white/[0.03] border border-white/10 rounded-2xl p-8 space-y-10 backdrop-blur-sm">
+
+          {/* Language */}
+          <section>
+            <SectionLabel index="01" label="Programming Language" />
+            <div className="grid grid-cols-3 gap-3 mt-4">
+              {LANGUAGES.map((lang) => (
+                <button
+                  key={lang}
+                  onClick={() => setLanguage(lang)}
+                  className={`
+                    px-4 py-3 rounded-lg border text-sm font-medium transition-all duration-200
+                    ${language === lang
+                      ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                      : 'border-white/10 text-zinc-400 hover:border-white/30 hover:text-white'}
+                  `}
+                  style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                >
+                  {lang}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* Difficulty */}
+          <section>
+            <SectionLabel index="02" label="Difficulty Level" />
+            <div className="grid grid-cols-3 gap-3 mt-4">
+              {DIFFICULTIES.map((d) => (
+                <button
+                  key={d}
+                  onClick={() => setDifficulty(d)}
+                  className={`
+                    px-4 py-3 rounded-lg border text-sm font-semibold transition-all duration-200
+                    ${difficulty === d
+                      ? `${DIFF_BG[d]} ${DIFF_COLORS[d]}`
+                      : 'border-white/10 text-zinc-400 hover:border-white/30 hover:text-white'}
+                  `}
+                >
+                  {d}
+                  <DifficultyMeta d={d} active={difficulty === d} />
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* Topics */}
+          <section>
+            <SectionLabel
+              index="03"
+              label={`Topics${language ? ` — ${language}` : ''}`}
+              note={selectedTopics.length > 0 ? `${selectedTopics.length} selected` : 'select all that apply'}
+            />
+            {!language ? (
+              <p
+                className="mt-4 text-zinc-600 text-sm italic"
+                style={{ fontFamily: "'JetBrains Mono', monospace" }}
+              >
+                ← Select a language first
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2 mt-4">
+                {availableTopics.map((topic) => (
+                  <button
+                    key={topic}
+                    onClick={() => toggleTopic(topic)}
+                    className={`
+                      px-3 py-1.5 rounded-md border text-xs font-medium transition-all duration-150
+                      ${selectedTopics.includes(topic)
+                        ? 'border-amber-400/60 bg-amber-400/10 text-amber-300'
+                        : 'border-white/10 text-zinc-500 hover:border-white/25 hover:text-zinc-300'}
+                    `}
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    {selectedTopics.includes(topic) ? '✓ ' : ''}{topic}
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Error */}
+          {error && (
+            <div
+              className="text-red-400 text-sm border border-red-400/30 bg-red-400/10 px-4 py-3 rounded-lg"
+              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+            >
+              ⚠ {error}
+            </div>
+          )}
+
+          {/* Generate button */}
+          <button
+            onClick={handleGenerate}
+            className="w-full py-4 bg-amber-400 hover:bg-amber-300 text-black font-black text-lg rounded-xl transition-all duration-200 tracking-wide shadow-[0_0_40px_rgba(251,191,36,0.2)] hover:shadow-[0_0_60px_rgba(251,191,36,0.35)]"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            GENERATE PRACTICE SESSION →
+          </button>
+
+          {/* Phase preview */}
+          <div className="grid grid-cols-3 gap-3 pt-2">
+            {[
+              { label: 'Code Understanding', icon: '🧠', score: '10 pts' },
+              { label: 'Bug Detection', icon: '🐛', score: '10 pts' },
+              { label: 'Prompt Engineering', icon: '✍️', score: '10 pts' },
+            ].map((phase) => (
+              <div
+                key={phase.label}
+                className="border border-white/5 rounded-lg p-3 text-center space-y-1"
+              >
+                <div className="text-xl">{phase.icon}</div>
+                <div className="text-zinc-400 text-xs leading-tight">{phase.label}</div>
+                <div
+                  className="text-amber-400 text-xs"
+                  style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                >
+                  {phase.score}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+//  Sub-components
+// ─────────────────────────────────────────────
+
+function SectionLabel({
+  index,
+  label,
+  note,
+}: {
+  index: string;
+  label: string;
+  note?: string;
+}) {
+  return (
+    <div className="flex items-baseline gap-3">
+      <span
+        className="text-amber-400/50 text-xs"
+        style={{ fontFamily: "'JetBrains Mono', monospace" }}
+      >
+        {index}
+      </span>
+      <span className="text-white font-semibold text-sm uppercase tracking-wider">{label}</span>
+      {note && (
+        <span
+          className="text-zinc-600 text-xs ml-auto"
+          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+        >
+          {note}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function DifficultyMeta({ d, active }: { d: Difficulty; active: boolean }) {
+  const meta: Record<Difficulty, string> = {
+    Easy: '20–50 lines',
+    Medium: '50–100 lines',
+    Hard: '100–200 lines',
+  };
+  return (
+    <div
+      className={`text-[10px] mt-0.5 ${active ? 'opacity-80' : 'opacity-40'}`}
+      style={{ fontFamily: "'JetBrains Mono', monospace" }}
+    >
+      {meta[d]}
+    </div>
+  );
+}
+
+scorecardpage.tsx --->>
+'use client';
+
+/**
+ * components/ScoreCardPage.tsx
+ * Final assessment report card for the single case-study flow.
+ *
+ * Sections:
+ *  - Overall Score + Grade (/30)
+ *  - 3 sub-scores: Code Understanding / Bug Identification / Debug Quality
+ *  - Companion Session Summary (gate-respected transparency)
+ *  - Strengths / Weaknesses
+ *  - Expert Answer
+ *  - Knowledge Gaps + Improvement Plan
+ *  - Time Analytics
+ *  - New Session CTA
+ */
+
+import { useEffect } from 'react';
+import { useRouter } from 'next/navigation';
+import { useSession } from '../context/SessionContext';
+import { useAnalyzer, CaseStudyAnalysis } from '../components/analyzer';
+import { gradeColor } from '../lib/scoring';
+import { CASE_STUDY_RUBRIC } from '../constants/topics';
+
+export default function ScoreCardPage() {
+  const router = useRouter();
+  const { session, clearSession } = useSession();
+  const report = useAnalyzer(session);
+
+  useEffect(() => {
+    if (!session || session.phase !== 'complete') {
+      router.push('/');
+    }
+  }, [session, router]);
+
+  if (!report || !session) {
+    return (
+      <div className="min-h-screen bg-[#080809] flex items-center justify-center">
+        <div className="w-8 h-8 border-2 border-amber-400/40 border-t-amber-400 rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  const { scoreSummary, caseStudyAnalysis, knowledgeGaps, improvementPlan, timeInsights, overallGrade } = report;
+
+  const handleNewSession = () => {
+    clearSession();
+    router.push('/');
+  };
+
+  const subScores = [
+    { id: 'understanding', label: 'Code Understanding', icon: '🧠', value: scoreSummary.understandingScore },
+    { id: 'bugId', label: 'Bug Identification', icon: '🐛', value: scoreSummary.bugIdScore },
+    { id: 'debugQuality', label: 'Debug Quality', icon: '🛠️', value: scoreSummary.debugQualityScore },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#080809] text-white pb-20" style={{ fontFamily: "'Syne', sans-serif" }}>
+      {/* Header */}
+      <header className="border-b border-white/5 bg-[#0a0a0b] px-8 py-5 flex items-center justify-between sticky top-0 z-10">
+        <div className="text-amber-400 font-bold tracking-widest text-sm" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+          {'>'} REPORT_CARD.json
+        </div>
+        <div className="flex items-center gap-3">
+          <span className="text-zinc-500 text-xs">{session.language} · {session.level}</span>
+          <button
+            onClick={handleNewSession}
+            className="px-4 py-2 border border-amber-400/30 text-amber-400 text-xs rounded-lg hover:bg-amber-400/10 transition-colors"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            NEW SESSION
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-4xl mx-auto px-6 pt-12 space-y-10">
+
+        {/* ── Overall Score ── */}
+        <section className="text-center space-y-4">
+          <div className="text-zinc-500 text-xs uppercase tracking-widest mb-2">Total Score</div>
+          <div
+            className="text-8xl font-black tabular-nums"
+            style={{ fontFamily: "'JetBrains Mono', monospace", color: gradeColor(scoreSummary.totalScore, 30) }}
+          >
+            {scoreSummary.totalScore.toFixed(1)}
+          </div>
+          <div className="text-zinc-400 text-xl">/ 30</div>
+          <div
+            className="inline-block text-sm font-bold px-5 py-2 rounded-full border"
+            style={{
+              fontFamily: "'JetBrains Mono', monospace",
+              color: overallGrade === 'Expert' ? '#22c55e' : overallGrade === 'Proficient' ? '#eab308' : '#f97316',
+              borderColor: 'currentColor',
+            }}
+          >
+            {overallGrade.toUpperCase()}
+          </div>
+
+          <div className="grid grid-cols-3 gap-4 mt-8 max-w-lg mx-auto">
+            {subScores.map((item) => (
+              <div key={item.id} className="bg-white/3 border border-white/8 rounded-xl p-4 space-y-1">
+                <div className="text-xl">{item.icon}</div>
+                <div className="text-zinc-400 text-[11px] leading-tight">{item.label}</div>
+                <div
+                  className="text-2xl font-black"
+                  style={{ fontFamily: "'JetBrains Mono', monospace", color: gradeColor(item.value, 10) }}
+                >
+                  {item.value.toFixed(1)}
+                  <span className="text-zinc-600 text-base font-normal">/10</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <Divider />
+
+        {/* ── Companion Session Summary ── */}
+        <CompanionSummary analysis={caseStudyAnalysis} />
+
+        <Divider />
+
+        {/* ── Case Study Result ── */}
+        <CaseStudySection analysis={caseStudyAnalysis} />
+
+        <Divider />
+
+        {/* ── Knowledge Gaps ── */}
+        {knowledgeGaps.length > 0 && (
+          <section className="space-y-4">
+            <SectionTitle>Knowledge Gaps</SectionTitle>
+            <div className="grid grid-cols-1 gap-2">
+              {knowledgeGaps.map((gap, i) => (
+                <div key={i} className="flex items-start gap-3 border border-red-400/15 bg-red-400/5 rounded-xl px-4 py-3">
+                  <span className="text-red-400 mt-0.5">◆</span>
+                  <span className="text-zinc-300 text-sm">{gap}</span>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <Divider />
+
+        {/* ── Improvement Plan ── */}
+        {improvementPlan.length > 0 && (
+          <section className="space-y-4">
+            <SectionTitle>Improvement Plan</SectionTitle>
+            <div className="space-y-3">
+              {improvementPlan.map((item, i) => (
+                <div key={i} className="border border-white/8 bg-white/3 rounded-xl p-4 flex gap-4">
+                  <PriorityBadge priority={item.priority} />
+                  <div>
+                    <div className="text-white font-semibold text-sm mb-1">{item.area}</div>
+                    <div className="text-zinc-400 text-sm">{item.suggestion}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <Divider />
+
+        {/* ── Time Analytics ── */}
+        <section className="space-y-4">
+          <SectionTitle>Time Analytics</SectionTitle>
+          <div className="grid grid-cols-2 gap-3">
+            {timeInsights.map((ti) => (
+              <div key={ti.label} className="border border-white/8 bg-white/3 rounded-xl px-5 py-4">
+                <div className="text-zinc-500 text-xs mb-1">{ti.label}</div>
+                <div className="text-amber-300 text-xl font-bold" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                  {ti.value}
+                </div>
+                {ti.note && <div className="text-orange-400 text-xs mt-1">{ti.note}</div>}
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* ── CTA ── */}
+        <div className="pt-6 text-center">
+          <button
+            onClick={handleNewSession}
+            className="px-10 py-4 bg-amber-400 hover:bg-amber-300 text-black font-black text-lg rounded-xl transition-all duration-200 tracking-wide shadow-[0_0_40px_rgba(251,191,36,0.2)]"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            START NEW SESSION →
+          </button>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+//  Sub-components
+// ─────────────────────────────────────────────
+
+function Divider() {
+  return <div className="border-t border-white/5" />;
+}
+
+function SectionTitle({ children }: { children: React.ReactNode }) {
+  return (
+    <h2 className="text-zinc-300 font-bold text-sm uppercase tracking-widest flex items-center gap-2" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+      {children}
+    </h2>
+  );
+}
+
+function CompanionSummary({ analysis }: { analysis: CaseStudyAnalysis }) {
+  if (!analysis.usedCompanion) {
+    return (
+      <section className="space-y-3">
+        <SectionTitle>🎓 AI Companion</SectionTitle>
+        <p className="text-zinc-500 text-sm italic">Not used this session.</p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="space-y-3">
+      <SectionTitle>🎓 AI Companion Session</SectionTitle>
+      <div
+        className={`border rounded-xl p-4 flex items-start gap-3 ${
+          analysis.companionGateRespected ? 'border-emerald-500/25 bg-emerald-500/5' : 'border-red-500/20 bg-red-500/5'
+        }`}
+      >
+        <span className={analysis.companionGateRespected ? 'text-emerald-400' : 'text-red-400'}>
+          {analysis.companionGateRespected ? '✓' : '✗'}
+        </span>
+        <div>
+          <div className="text-xs font-bold text-zinc-300" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+            {analysis.companionGateRespected ? 'Explained understanding before asking for help' : 'Tried to skip understanding before asking for help'}
+          </div>
+          <div className="text-zinc-500 text-xs mt-1">{analysis.companionTranscriptSummary}</div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function CaseStudySection({ analysis }: { analysis: CaseStudyAnalysis }) {
+  return (
+    <section className="space-y-6">
+      <div className="flex items-center gap-3">
+        <span className="text-2xl">📋</span>
+        <SectionTitle>Case Study Result</SectionTitle>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4">
+        <StrengthWeakness label="Strengths ✓" items={analysis.strengths} positive />
+        <StrengthWeakness label="Weaknesses ✗" items={analysis.weaknesses} positive={false} />
+      </div>
+
+      {analysis.expertAnswer && (
+        <div className="border border-emerald-500/20 bg-emerald-500/5 rounded-xl p-5">
+          <div className="text-emerald-400 text-xs uppercase tracking-widest mb-3 font-semibold">
+            Expert Answer (with reasoning)
+          </div>
+          <p className="text-zinc-300 text-sm leading-relaxed whitespace-pre-wrap" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+            {analysis.expertAnswer}
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function StrengthWeakness({ label, items, positive }: { label: string; items: string[]; positive: boolean }) {
+  const color = positive ? 'text-emerald-400' : 'text-red-400';
+  const border = positive ? 'border-emerald-500/15 bg-emerald-500/5' : 'border-red-500/15 bg-red-500/5';
+
+  return (
+    <div className={`border ${border} rounded-xl p-4`}>
+      <div className={`${color} text-xs font-semibold uppercase tracking-wider mb-3`}>{label}</div>
+      {items.length === 0 ? (
+        <p className="text-zinc-600 text-xs italic">None recorded.</p>
+      ) : (
+        <ul className="space-y-2">
+          {items.map((item, i) => (
+            <li key={i} className="flex items-start gap-2 text-zinc-300 text-sm">
+              <span className={`${color} mt-0.5 text-xs`}>•</span>
+              <span>{item}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function PriorityBadge({ priority }: { priority: 'High' | 'Medium' | 'Low' }) {
+  const styles: Record<string, string> = {
+    High: 'bg-red-400/15 text-red-400 border-red-400/30',
+    Medium: 'bg-amber-400/15 text-amber-400 border-amber-400/30',
+    Low: 'bg-zinc-400/15 text-zinc-400 border-zinc-400/30',
+  };
+  return (
+    <span
+      className={`px-2 py-1 rounded text-[10px] font-bold border self-start flex-shrink-0 ${styles[priority]}`}
+      style={{ fontFamily: "'JetBrains Mono', monospace" }}
+    >
+      {priority}
+    </span>
+  );
+}
+
+scoring.tsx --->
+/**
+ * lib/scoring.ts
+ * Pure scoring helpers – no side effects, no API calls.
+ */
+
+import { Evaluation, HintUsage, TimeAnalytics, Message } from '../types';
+
+// ─────────────────────────────────────────────
+//  Hint penalty total
+// ─────────────────────────────────────────────
+
+export function totalHintPenalty(hints: HintUsage[]): number {
+  return hints.reduce((sum, h) => sum + h.penalty, 0);
+}
+
+/**
+ * Apply penalty to a raw score, clamped to 0.
+ */
+export function applyPenalty(rawScore: number, penalty: number): number {
+  return Math.max(0, rawScore - penalty);
+}
+
+// ─────────────────────────────────────────────
+//  Score normalization (defensive against AI scale drift)
+// ─────────────────────────────────────────────
+
+/**
+ * Ensures an AI-returned score always lands within [0, max].
+ * The Gemini prompts now explicitly ask for a 0–10 scale, but as a
+ * safety net (in case the AI ignores that), if a score comes back
+ * larger than max we assume it accidentally used a 0–100 scale and
+ * rescale it down (e.g. 80 -> 8) instead of just flattening it to max.
+ */
+export function normalizeScore(score: number, max = 10): number {
+  if (!Number.isFinite(score)) return 0;
+  const normalized = score > max ? score / 10 : score;
+  return Math.min(max, Math.max(0, normalized));
+}
+
+// ─────────────────────────────────────────────
+//  Aggregate scoring
+// ─────────────────────────────────────────────
+
+export interface ScoreSummary {
+  interviewRaw: number;
+  bugRaw: number;
+  promptRaw: number;
+  interviewPenalty: number;
+  bugPenalty: number;
+  promptPenalty: number;
+  interviewFinal: number;
+  bugFinal: number;
+  promptFinal: number;
+  totalRaw: number;
+  totalPenalty: number;
+  totalFinal: number;
+}
+
+export function buildScoreSummary(evaluations: Evaluation[]): ScoreSummary {
+  const get = (phase: 'interview' | 'bug' | 'prompt') =>
+    evaluations.find((e) => e.phase === phase);
+
+  const iv = get('interview');
+  const bug = get('bug');
+  const pe = get('prompt');
+
+  const ivRaw = iv?.rawScore ?? 0;
+  const bugRaw = bug?.rawScore ?? 0;
+  const peRaw = pe?.rawScore ?? 0;
+
+  const ivPen = iv?.hintPenalty ?? 0;
+  const bugPen = bug?.hintPenalty ?? 0;
+  const pePen = pe?.hintPenalty ?? 0;
+
+  const ivFinal = applyPenalty(ivRaw, ivPen);
+  const bugFinal = applyPenalty(bugRaw, bugPen);
+  const peFinal = applyPenalty(peRaw, pePen);
+
+  return {
+    interviewRaw: ivRaw,
+    bugRaw,
+    promptRaw: peRaw,
+    interviewPenalty: ivPen,
+    bugPenalty: bugPen,
+    promptPenalty: pePen,
+    interviewFinal: ivFinal,
+    bugFinal,
+    promptFinal: peFinal,
+    totalRaw: ivRaw + bugRaw + peRaw,
+    totalPenalty: ivPen + bugPen + pePen,
+    totalFinal: ivFinal + bugFinal + peFinal,
+  };
+}
+
+// ─────────────────────────────────────────────
+//  Time Analytics builder
+// ─────────────────────────────────────────────
+
+export function buildTimeAnalytics(
+  messages: Message[],
+  startTime: number,
+  endTime: number,
+): TimeAnalytics {
+  const userMessages = messages.filter((m) => m.role === 'user');
+
+  // Response times = gap between consecutive user messages
+  const responseTimes: number[] = [];
+  for (let i = 1; i < userMessages.length; i++) {
+    responseTimes.push(userMessages[i].timestamp - userMessages[i - 1].timestamp);
+  }
+
+  const totalTime = endTime - startTime;
+  const avgResponse =
+    responseTimes.length > 0
+      ? responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length
+      : 0;
+
+  const phases = ['idle', 'reading', 'interview', 'bug', 'prompt', 'complete'] as const;
+
+  // Time per phase = sum of response times within that phase
+  const timePerPhase: Record<string, number> = {};
+  for (const phase of phases) {
+    const phaseMessages = messages.filter(
+      (m) => m.role === 'user' && m.phase === phase,
+    );
+    // approx: last - first timestamp in that phase, or 0
+    if (phaseMessages.length >= 2) {
+      timePerPhase[phase] =
+        phaseMessages[phaseMessages.length - 1].timestamp -
+        phaseMessages[0].timestamp;
+    } else {
+      timePerPhase[phase] = 0;
+    }
+  }
+
+  return {
+    totalTime,
+    averageResponseTime: avgResponse,
+    fastestResponse: responseTimes.length ? Math.min(...responseTimes) : 0,
+    slowestResponse: responseTimes.length ? Math.max(...responseTimes) : 0,
+    timePerPhase: timePerPhase as TimeAnalytics['timePerPhase'],
+    responseTimes,
+  };
+}
+
+// ─────────────────────────────────────────────
+//  Grade label helpers
+// ─────────────────────────────────────────────
+
+export function gradeLabel(score: number, max = 30): string {
+  const pct = (score / max) * 100;
+  if (pct >= 90) return 'Expert';
+  if (pct >= 75) return 'Proficient';
+  if (pct >= 55) return 'Developing';
+  if (pct >= 35) return 'Beginner';
+  return 'Needs Work';
+}
+
+export function gradeColor(score: number, max = 10): string {
+  const pct = (score / max) * 100;
+  if (pct >= 80) return '#22c55e';
+  if (pct >= 60) return '#eab308';
+  if (pct >= 40) return '#f97316';
+  return '#ef4444';
+}
+
+// ─────────────────────────────────────────────
+//  Unique session ID
+// ─────────────────────────────────────────────
+
+export function generateSessionId(): string {
+  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+// ─────────────────────────────────────────────
+//  Format milliseconds → human-readable
+// ─────────────────────────────────────────────
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const secs = Math.floor(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export function formatClock(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+scoring.ts --->>
+
+/**
+ * lib/scoring.ts
+ * Pure scoring helpers – no side effects, no API calls.
+ */
+
+import { Evaluation, HintUsage, TimeAnalytics, Message } from '../types';
+
+// ─────────────────────────────────────────────
+//  Hint penalty total
+// ─────────────────────────────────────────────
+
+export function totalHintPenalty(hints: HintUsage[]): number {
+  return hints.reduce((sum, h) => sum + h.penalty, 0);
+}
+
+/**
+ * Apply penalty to a raw score, clamped to 0.
+ */
+export function applyPenalty(rawScore: number, penalty: number): number {
+  return Math.max(0, rawScore - penalty);
+}
+
+// ─────────────────────────────────────────────
+//  Score normalization (defensive against AI scale drift)
+// ─────────────────────────────────────────────
+
+/**
+ * Ensures an AI-returned score always lands within [0, max].
+ * The Gemini prompts now explicitly ask for a 0–10 scale, but as a
+ * safety net (in case the AI ignores that), if a score comes back
+ * larger than max we assume it accidentally used a 0–100 scale and
+ * rescale it down (e.g. 80 -> 8) instead of just flattening it to max.
+ */
+export function normalizeScore(score: number, max = 10): number {
+  if (!Number.isFinite(score)) return 0;
+  const normalized = score > max ? score / 10 : score;
+  return Math.min(max, Math.max(0, normalized));
+}
+
+// ─────────────────────────────────────────────
+//  Aggregate scoring
+// ─────────────────────────────────────────────
+
+export interface ScoreSummary {
+  interviewRaw: number;
+  bugRaw: number;
+  promptRaw: number;
+  interviewPenalty: number;
+  bugPenalty: number;
+  promptPenalty: number;
+  interviewFinal: number;
+  bugFinal: number;
+  promptFinal: number;
+  totalRaw: number;
+  totalPenalty: number;
+  totalFinal: number;
+}
+
+export function buildScoreSummary(evaluations: Evaluation[]): ScoreSummary {
+  const get = (phase: 'interview' | 'bug' | 'prompt') =>
+    evaluations.find((e) => e.phase === phase);
+
+  const iv = get('interview');
+  const bug = get('bug');
+  const pe = get('prompt');
+
+  const ivRaw = iv?.rawScore ?? 0;
+  const bugRaw = bug?.rawScore ?? 0;
+  const peRaw = pe?.rawScore ?? 0;
+
+  const ivPen = iv?.hintPenalty ?? 0;
+  const bugPen = bug?.hintPenalty ?? 0;
+  const pePen = pe?.hintPenalty ?? 0;
+
+  const ivFinal = applyPenalty(ivRaw, ivPen);
+  const bugFinal = applyPenalty(bugRaw, bugPen);
+  const peFinal = applyPenalty(peRaw, pePen);
+
+  return {
+    interviewRaw: ivRaw,
+    bugRaw,
+    promptRaw: peRaw,
+    interviewPenalty: ivPen,
+    bugPenalty: bugPen,
+    promptPenalty: pePen,
+    interviewFinal: ivFinal,
+    bugFinal,
+    promptFinal: peFinal,
+    totalRaw: ivRaw + bugRaw + peRaw,
+    totalPenalty: ivPen + bugPen + pePen,
+    totalFinal: ivFinal + bugFinal + peFinal,
+  };
+}
+
+// ─────────────────────────────────────────────
+//  Time Analytics builder
+// ─────────────────────────────────────────────
+
+export function buildTimeAnalytics(
+  messages: Message[],
+  startTime: number,
+  endTime: number,
+): TimeAnalytics {
+  const userMessages = messages.filter((m) => m.role === 'user');
+
+  // Response times = gap between consecutive user messages
+  const responseTimes: number[] = [];
+  for (let i = 1; i < userMessages.length; i++) {
+    responseTimes.push(userMessages[i].timestamp - userMessages[i - 1].timestamp);
+  }
+
+  const totalTime = endTime - startTime;
+  const avgResponse =
+    responseTimes.length > 0
+      ? responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length
+      : 0;
+
+  const phases = ['idle', 'reading', 'interview', 'bug', 'prompt', 'complete'] as const;
+
+  // Time per phase = sum of response times within that phase
+  const timePerPhase: Record<string, number> = {};
+  for (const phase of phases) {
+    const phaseMessages = messages.filter(
+      (m) => m.role === 'user' && m.phase === phase,
+    );
+    // approx: last - first timestamp in that phase, or 0
+    if (phaseMessages.length >= 2) {
+      timePerPhase[phase] =
+        phaseMessages[phaseMessages.length - 1].timestamp -
+        phaseMessages[0].timestamp;
+    } else {
+      timePerPhase[phase] = 0;
+    }
+  }
+
+  return {
+    totalTime,
+    averageResponseTime: avgResponse,
+    fastestResponse: responseTimes.length ? Math.min(...responseTimes) : 0,
+    slowestResponse: responseTimes.length ? Math.max(...responseTimes) : 0,
+    timePerPhase: timePerPhase as TimeAnalytics['timePerPhase'],
+    responseTimes,
+  };
+}
+
+// ─────────────────────────────────────────────
+//  Grade label helpers
+// ─────────────────────────────────────────────
+
+export function gradeLabel(score: number, max = 30): string {
+  const pct = (score / max) * 100;
+  if (pct >= 90) return 'Expert';
+  if (pct >= 75) return 'Proficient';
+  if (pct >= 55) return 'Developing';
+  if (pct >= 35) return 'Beginner';
+  return 'Needs Work';
+}
+
+export function gradeColor(score: number, max = 10): string {
+  const pct = (score / max) * 100;
+  if (pct >= 80) return '#22c55e';
+  if (pct >= 60) return '#eab308';
+  if (pct >= 40) return '#f97316';
+  return '#ef4444';
+}
+
+// ─────────────────────────────────────────────
+//  Unique session ID
+// ─────────────────────────────────────────────
+
+export function generateSessionId(): string {
+  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+// ─────────────────────────────────────────────
+//  Format milliseconds → human-readable
+// ─────────────────────────────────────────────
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const secs = Math.floor(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export function formatClock(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+analyzer.tsx --->>
+'use client';
+
+/**
+ * components/analyzer.tsx
+ * PRD §17 – Analyzer: generates the final assessment report.
+ *
+ * Responsibilities:
+ *  - Produce honest, specific, actionable analysis
+ *  - Identify knowledge gaps
+ *  - Generate improvement plan
+ *  - Format expert solutions (ideal answer + reasoning, per Q&A Mini-Q5)
+ *  - Never produce generic feedback
+ */
+
+import { useMemo } from 'react';
+import { SessionRecord, Evaluation } from '../types';
+import { buildScoreSummary, gradeLabel, gradeColor, formatDuration } from '../lib/scoring';
+import { PROMPT_ENG_CRITERIA } from '../constants/topics';
+
+// ─────────────────────────────────────────────
+//  Types
+// ─────────────────────────────────────────────
+
+export interface AnalysisReport {
+  overallGrade: string;
+  overallColor: string;
+
+  interviewAnalysis: PhaseAnalysis;
+  bugAnalysis: PhaseAnalysis;
+  promptAnalysis: PromptPhaseAnalysis;
+
+  knowledgeGaps: string[];
+  improvementPlan: ImprovementItem[];
+
+  timeInsights: TimeInsight[];
+  hintSummary: HintSummary;
+
+  scoreSummary: ReturnType<typeof buildScoreSummary>;
+}
+
+export interface PhaseAnalysis {
+  rawScore: number;
+  finalScore: number;
+  penalty: number;
+  strengths: string[];
+  weaknesses: string[];
+  expertAnswer: string;
+  questionBreakdown: QuestionBreakdown[];
+}
+
+export interface PromptPhaseAnalysis extends PhaseAnalysis {
+  criteriaBreakdown: CriteriaBreakdown[];
+  idealPrompt: string;
+}
+
+export interface QuestionBreakdown {
+  index: number;
+  question: string;
+  answer: string;
+  score: number;
+  feedback: string;
+}
+
+export interface CriteriaBreakdown {
+  id: string;
+  label: string;
+  achieved: boolean;
+  feedback: string;
+}
+
+export interface ImprovementItem {
+  area: string;
+  priority: 'High' | 'Medium' | 'Low';
+  suggestion: string;
+  resource?: string;
+}
+
+export interface TimeInsight {
+  label: string;
+  value: string;
+  note?: string;
+}
+
+export interface HintSummary {
+  totalPenalty: number;
+  rawPenalty: number;
+  hintsUsed: number;
+}
+
+// ─────────────────────────────────────────────
+//  useAnalyzer Hook
+// ─────────────────────────────────────────────
+
+export function useAnalyzer(session: SessionRecord | null): AnalysisReport | null {
+  return useMemo(() => {
+    if (!session || session.phase !== 'complete') return null;
+
+    const { evaluations, timeAnalytics, hintPenalty } = session;
+    const scoreSummary = buildScoreSummary(evaluations);
+
+    const ivEval = evaluations.find((e) => e.phase === 'interview');
+    const bugEval = evaluations.find((e) => e.phase === 'bug');
+    const peEval = evaluations.find((e) => e.phase === 'prompt');
+
+    // ── Interview Analysis ──────────────────
+
+    const interviewAnalysis: PhaseAnalysis = {
+      rawScore: ivEval?.rawScore ?? 0,
+      finalScore: ivEval?.finalScore ?? 0,
+      penalty: ivEval?.hintPenalty ?? 0,
+      strengths: ivEval?.strengths ?? [],
+      weaknesses: ivEval?.weaknesses ?? [],
+      expertAnswer: ivEval?.expertAnswer ?? '',
+      questionBreakdown: (ivEval?.questionScores ?? []).map((q) => ({
+        index: q.questionIndex,
+        question: q.question,
+        answer: q.userAnswer,
+        score: q.score,
+        feedback: q.feedback,
+      })),
+    };
+
+    // ── Bug Analysis ────────────────────────
+
+    const bugAnalysis: PhaseAnalysis = {
+      rawScore: bugEval?.rawScore ?? 0,
+      finalScore: bugEval?.finalScore ?? 0,
+      penalty: bugEval?.hintPenalty ?? 0,
+      strengths: bugEval?.strengths ?? [],
+      weaknesses: bugEval?.weaknesses ?? [],
+      expertAnswer: bugEval?.expertAnswer ?? '',
+      questionBreakdown: [],
+    };
+
+    // ── PE Analysis ─────────────────────────
+
+    // Try to parse criteria from system message
+    const peSystemMsg = session.messages.find(
+      (m) => m.role === 'system' && m.phase === 'prompt',
+    );
+    let peCriteria: CriteriaBreakdown[] = PROMPT_ENG_CRITERIA.map((c) => ({
+      id: c.id,
+      label: c.label,
+      achieved: false,
+      feedback: 'Not evaluated.',
+    }));
+
+    if (peSystemMsg) {
+      try {
+        const parsed = JSON.parse(peSystemMsg.content);
+        if (Array.isArray(parsed.criteria)) {
+          peCriteria = parsed.criteria.map((c: {
+            id: string;
+            label: string;
+            score: number;
+            feedback: string;
+          }) => ({
+            id: c.id,
+            label: c.label,
+            achieved: c.score === 1,
+            feedback: c.feedback,
+          }));
+        }
+      } catch {
+        // Keep defaults
+      }
+    }
+
+    const promptAnalysis: PromptPhaseAnalysis = {
+      rawScore: peEval?.rawScore ?? 0,
+      finalScore: peEval?.finalScore ?? 0,
+      penalty: peEval?.hintPenalty ?? 0,
+      strengths: peEval?.strengths ?? [],
+      weaknesses: peEval?.weaknesses ?? [],
+      expertAnswer: peEval?.expertAnswer ?? '',
+      questionBreakdown: [],
+      criteriaBreakdown: peCriteria,
+      idealPrompt: peEval?.expertAnswer ?? '',
+    };
+
+    // ── Knowledge Gaps ──────────────────────
+    // Aggregate all weaknesses as knowledge gaps, deduplicating
+
+    const allWeaknesses = [
+      ...(ivEval?.weaknesses ?? []),
+      ...(bugEval?.weaknesses ?? []),
+      ...(peEval?.weaknesses ?? []),
+    ];
+    const knowledgeGaps = Array.from(new Set(allWeaknesses)).filter(Boolean);
+
+    // ── Improvement Plan ────────────────────
+
+    const improvementPlan: ImprovementItem[] = knowledgeGaps.slice(0, 5).map((gap, i) => ({
+      area: gap,
+      priority: i < 2 ? 'High' : i < 4 ? 'Medium' : 'Low',
+      suggestion: `Review and practice ${gap} concepts with hands-on examples.`,
+    }));
+
+    // Add PE-specific improvements for failed criteria
+    peCriteria
+      .filter((c) => !c.achieved)
+      .slice(0, 3)
+      .forEach((c) => {
+        improvementPlan.push({
+          area: `Prompt Engineering – ${c.label}`,
+          priority: 'Medium',
+          suggestion: c.feedback,
+        });
+      });
+
+    // ── Time Insights ───────────────────────
+
+    const timeInsights: TimeInsight[] = [
+      {
+        label: 'Total Session Time',
+        value: formatDuration(timeAnalytics.totalTime),
+      },
+      {
+        label: 'Avg. Response Time',
+        value: formatDuration(timeAnalytics.averageResponseTime),
+        note: timeAnalytics.averageResponseTime > 120000 ? 'Consider faster recall.' : undefined,
+      },
+      {
+        label: 'Fastest Response',
+        value: formatDuration(timeAnalytics.fastestResponse),
+      },
+      {
+        label: 'Slowest Response',
+        value: formatDuration(timeAnalytics.slowestResponse),
+      },
+    ];
+
+    // ── Hint Summary ────────────────────────
+
+    const hintsUsed = session.messages.filter(
+      (m) => m.role === 'ai' && m.content.startsWith('💡 Hint'),
+    ).length;
+
+    const hintSummary: HintSummary = {
+      totalPenalty: hintPenalty,
+      rawPenalty: hintPenalty,
+      hintsUsed,
+    };
+
+    // ── Overall Grade ────────────────────────
+
+    const overallGrade = gradeLabel(scoreSummary.totalFinal, 30);
+    const overallColor = gradeColor(scoreSummary.totalFinal, 30);
+
+    return {
+      overallGrade,
+      overallColor,
+      interviewAnalysis,
+      bugAnalysis,
+      promptAnalysis,
+      knowledgeGaps,
+      improvementPlan,
+      timeInsights,
+      hintSummary,
+      scoreSummary,
+    };
+  }, [session]);
+}
+practice page.tsx --->>
+'use client';
+
+/**
+ * components/PracticePage.tsx
+ * PRD §7.2 – Main assessment environment.
+ */
+
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
+import { useSession } from '../context/SessionContext';
+import { useExaminer } from '../components/examiner';
+import { loadConfig } from '../lib/storage';
+import { formatClock } from '../lib/scoring';
+import { SessionConfig, HintLevel, Phase } from '../types';
+import { DIFFICULTY_LINE_COUNTS, REAL_WORLD_SCENARIOS } from '../constants/topics';
+import { generateCode } from '../lib/gemini';
+
+// ─────────────────────────────────────────────
+//  Phase labels & colors
+// ─────────────────────────────────────────────
+
+const PHASE_LABELS: Record<Phase, string> = {
+  idle: 'IDLE',
+  reading: 'READING CODE',
+  interview: 'PHASE 1 — CODE UNDERSTANDING',
+  bug: 'PHASE 2 — BUG DETECTION',
+  prompt: 'PHASE 3 — PROMPT ENGINEERING',
+  complete: 'ASSESSMENT COMPLETE',
+};
+
+const PHASE_COLORS: Record<Phase, string> = {
+  idle: 'text-zinc-400',
+  reading: 'text-blue-400',
+  interview: 'text-amber-400',
+  bug: 'text-red-400',
+  prompt: 'text-violet-400',
+  complete: 'text-emerald-400',
+};
+
+// ─────────────────────────────────────────────
+//  Minimal Web Speech API typing
+// ─────────────────────────────────────────────
+
+interface SpeechWindow extends Window {
+  SpeechRecognition?: any;
+  webkitSpeechRecognition?: any;
+}
+
+// ─────────────────────────────────────────────
+//  Component
+// ─────────────────────────────────────────────
+
+export default function PracticePage() {
+  const router = useRouter();
+  const { session, initSession, addMessage, advancePhase } = useSession();
+  const examiner = useExaminer();
+
+  const [generatingCode, setGeneratingCode] = useState(false);
+  const [codeError, setCodeError] = useState('');
+  const [chatInput, setChatInput] = useState('');
+  const [isAiTyping, setIsAiTyping] = useState(false);
+  const [hintMenuOpen, setHintMenuOpen] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [interviewStarted, setInterviewStarted] = useState(false);
+  const [phaseEndPending, setPhaseEndPending] = useState(false);
+
+  // ── Voice (Phase 1 only) ──────────────────
+  const [voiceSupported, setVoiceSupported] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<'voice' | 'text'>('text');
+  const [isRecording, setIsRecording] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const recognitionRef = useRef<any>(null);
+  const transcriptRef = useRef('');
+
+  const chatEndRef = useRef<HTMLDivElement>(null);
+  const timerRef = useRef<NodeJS.Timeout | null>(null);
+
+  const hasFetchedRef = useRef(false);
+
+  const phase = session?.phase ?? 'idle';
+  const messages = session?.messages ?? [];
+
+  // ── Auto-scroll chat ─────────────────────
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  // ── Timer ────────────────────────────────
+  useEffect(() => {
+    if (session?.startTime) {
+      timerRef.current = setInterval(() => {
+        setElapsed(Math.floor((Date.now() - session.startTime) / 1000));
+      }, 1000);
+    }
+    return () => { if (timerRef.current) clearInterval(timerRef.current); };
+  }, [session?.startTime]);
+
+  // ── Detect voice support on mount ────────
+  useEffect(() => {
+    const w = window as SpeechWindow;
+    const SpeechRecognitionCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (SpeechRecognitionCtor) {
+      setVoiceSupported(true);
+      setVoiceMode('voice');
+    } else {
+      setVoiceSupported(false);
+      setVoiceMode('text');
+    }
+  }, []);
+
+  // ── Stop active recording if phase changes ──
+  useEffect(() => {
+    if (phase !== 'interview' && recognitionRef.current && isRecording) {
+      recognitionRef.current.stop();
+    }
+  }, [phase, isRecording]);
+
+  // ── Cleanup recognition on unmount ───────
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        try { recognitionRef.current.stop(); } catch { /* no-op */ }
+      }
+    };
+  }, []);
+
+  // ── Generate code on mount ───────────────
+  useEffect(() => {
+    if ((session && session.generatedCode) || hasFetchedRef.current) return;
+
+    const config = loadConfig<SessionConfig>();
+    if (!config) { router.push('/'); return; }
+
+    const generate = async () => {
+      hasFetchedRef.current = true;
+      setGeneratingCode(true);
+      setCodeError('');
+      try {
+        const scenario = REAL_WORLD_SCENARIOS[Math.floor(Math.random() * REAL_WORLD_SCENARIOS.length)];
+        const lineBounds = DIFFICULTY_LINE_COUNTS[config.difficulty];
+        const code = await generateCode(config.language, config.difficulty, config.topics, scenario, lineBounds);
+        initSession(code);
+      } catch (err) {
+        hasFetchedRef.current = false;
+        setCodeError('Failed to generate code. Check your API key or network connection.');
+      } finally {
+        setGeneratingCode(false);
+      }
+    };
+
+    generate();
+  }, [session?.generatedCode, router, initSession]);
+
+  // ── Start Interview (Phase 1) ────────────
+  const handleStartInterview = useCallback(async () => {
+    if (!session || isAiTyping) return;
+    advancePhase(); // reading → interview
+    setInterviewStarted(true);
+    setIsAiTyping(true);
+    try {
+      await examiner.beginInterview();
+    } catch {
+      addMessage({ role: 'ai', content: '⚠ Failed to start interview. Please retry.', phase: 'interview' });
+    } finally {
+      setIsAiTyping(false);
+    }
+  }, [session, isAiTyping, advancePhase, examiner, addMessage]);
+
+  // ── Core submission logic (shared by typed Send and voice auto-send) ──
+  const processSubmission = useCallback(async (trimmed: string) => {
+    if (!trimmed || isAiTyping || !session) return;
+    setIsAiTyping(true);
+
+    try {
+      if (phase === 'interview') {
+        const { isPhaseEnd } = await examiner.submitAnswer(trimmed);
+
+        if (isPhaseEnd) {
+          setPhaseEndPending(true);
+          advancePhase(); // interview → bug
+          setPhaseEndPending(false);
+          
+          addMessage({ 
+            role: 'ai', 
+            content: 'Phase 1 Complete. Moving to Bug Detection. Can you find the hidden bugs in this code? (You can ask up to 3 cross-questions).', 
+            phase: 'bug' 
+          });
+        }
+
+      } else if (phase === 'bug') {
+        const { isPhaseEnd } = await examiner.submitBugReport(trimmed);
+        
+        if (isPhaseEnd) {
+          advancePhase(); // bug → prompt
+          addMessage({ 
+            role: 'ai', 
+            content: 'Phase 2 Complete. Now, write a precise system prompt instructing an AI to fix these exact bugs. (You can ask up to 3 cross-questions).', 
+            phase: 'prompt' 
+          });
+        }
+
+      } else if (phase === 'prompt') {
+        const { isPhaseEnd } = await examiner.submitPrompt(trimmed);
+        
+        if (isPhaseEnd) {
+          addMessage({
+            role: 'ai',
+            content: '✅ All phases complete. Generating your report card…',
+            phase: 'prompt',
+          });
+          await examiner.finalise();
+          router.push('/scorecard');
+        }
+      }
+    } catch (err) {
+      addMessage({ role: 'ai', content: '⚠ An error occurred. Please try again.', phase });
+      console.error(err);
+    } finally {
+      setIsAiTyping(false);
+    }
+  }, [isAiTyping, session, phase, examiner, advancePhase, addMessage, router]);
+
+  // ── Typed submit (Send button / Enter key) ───────────────
+  const handleSend = useCallback(() => {
+    const trimmed = chatInput.trim();
+    if (!trimmed) return;
+    setChatInput('');
+    processSubmission(trimmed);
+  }, [chatInput, processSubmission]);
+
+  // ── Voice: push-to-talk handlers (Phase 1 only) ──────────
+  const startRecording = useCallback(() => {
+    if (!voiceSupported || isAiTyping || isRecording || phase !== 'interview') return;
+
+    const w = window as SpeechWindow;
+    const SpeechRecognitionCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SpeechRecognitionCtor) return;
+
+    const recognition = new SpeechRecognitionCtor();
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = true;
+
+    transcriptRef.current = '';
+    setInterimTranscript('');
+
+    recognition.onresult = (event: any) => {
+      let finalText = '';
+      let interimText = '';
+      for (let i = 0; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalText += transcript + ' ';
+        else interimText += transcript;
+      }
+      transcriptRef.current = finalText.trim();
+      setInterimTranscript((finalText + interimText).trim());
+    };
+
+    recognition.onerror = () => setIsRecording(false);
+    recognition.onend = () => {
+      setIsRecording(false);
+      const finalAnswer = transcriptRef.current.trim();
+      setInterimTranscript('');
+      if (finalAnswer) processSubmission(finalAnswer);
+    };
+
+    recognitionRef.current = recognition;
+    setIsRecording(true);
+    recognition.start();
+  }, [voiceSupported, isAiTyping, isRecording, phase, processSubmission]);
+
+  const stopRecording = useCallback(() => {
+    if (recognitionRef.current && isRecording) recognitionRef.current.stop();
+  }, [isRecording]);
+
+  // ── Hint ─────────────────────────────────
+  const handleHint = useCallback(async (level: HintLevel) => {
+    setHintMenuOpen(false);
+    setIsAiTyping(true);
+    try {
+      await examiner.getHint(level);
+    } catch {
+      addMessage({ role: 'ai', content: '⚠ Hint unavailable. Try again.', phase });
+    } finally {
+      setIsAiTyping(false);
+    }
+  }, [examiner, addMessage, phase]);
+
+  // ─────────────────────────────────────────────
+  //  Render
+  // ─────────────────────────────────────────────
+
+  const visibleMessages = messages.filter((m) => m.role !== 'system');
+  const showVoiceUI = phase === 'interview' && voiceSupported && voiceMode === 'voice';
+
+  return (
+    <div className="h-screen flex flex-col bg-[#080809] text-white overflow-hidden" style={{ fontFamily: "'Syne', sans-serif" }}>
+      {/* ── Top Bar ── */}
+      <header className="flex items-center justify-between px-6 py-3 border-b border-white/5 bg-[#0a0a0b] z-20 flex-shrink-0">
+        <div className="flex items-center gap-6">
+          <div className="text-amber-400 font-bold text-lg tabular-nums" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+            ⏱ {formatClock(elapsed)}
+          </div>
+          <div className={`text-xs font-semibold tracking-widest uppercase ${PHASE_COLORS[phase]}`} style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+            {PHASE_LABELS[phase]}
+          </div>
+          {phase === 'interview' && (
+            <div className="text-zinc-500 text-xs flex gap-4" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+              <span>Q{session?.currentQuestionIndex ?? 0} / 10</span>
+              {(session?.interviewFailures ?? 0) > 0 && (
+                <span className="text-red-400">Strikes: {session?.interviewFailures} / 3</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3">
+          {['interview', 'bug', 'prompt'].includes(phase) && (
+            <div className="relative">
+              <button
+                onClick={() => setHintMenuOpen((v) => !v)}
+                className="px-3 py-1.5 rounded-lg border border-violet-500/40 text-violet-400 text-xs hover:bg-violet-500/10 transition-colors"
+                style={{ fontFamily: "'JetBrains Mono', monospace" }}
+              >
+                💡 HINT
+              </button>
+              {hintMenuOpen && (
+                <div className="absolute right-0 top-9 z-30 bg-[#111113] border border-white/10 rounded-xl overflow-hidden shadow-2xl w-52">
+                  {([1, 2, 3] as HintLevel[]).map((lvl) => {
+                    const penalty = [0.5, 1, 2][lvl - 1];
+                    const labels = ['Small clue', 'Stronger clue', 'Reasoning path'];
+                    return (
+                      <button
+                        key={lvl}
+                        onClick={() => handleHint(lvl)}
+                        className="w-full text-left px-4 py-3 hover:bg-white/5 transition-colors border-b border-white/5 last:border-0"
+                      >
+                        <div className="text-white text-xs font-semibold" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                          Level {lvl} — {labels[lvl - 1]}
+                        </div>
+                        <div className="text-red-400 text-xs mt-0.5" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                          Penalty: -{penalty} pts
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+          {session && (
+            <>
+              <span className="text-zinc-600 text-xs border border-white/5 px-2 py-1 rounded-md">{session.language}</span>
+              <span className="text-zinc-600 text-xs border border-white/5 px-2 py-1 rounded-md">{session.level}</span>
+            </>
+          )}
+        </div>
+      </header>
+
+      {/* ── Main split ── */}
+      <div className="flex flex-1 overflow-hidden">
+        {/* Left: Code Panel */}
+        <div className="w-1/2 border-r border-white/5 flex flex-col overflow-hidden">
+          <div className="px-5 py-3 border-b border-white/5 flex items-center gap-3">
+            <span className="text-zinc-500 text-xs uppercase tracking-wider" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+              Code Snippet
+            </span>
+            {session && (
+              <div className="flex gap-1.5 ml-auto flex-wrap">
+                {session.topics.map((t) => (
+                  <span key={t} className="text-[10px] px-1.5 py-0.5 rounded bg-amber-400/10 text-amber-400/70 border border-amber-400/20" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                    {t}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 overflow-auto">
+            {generatingCode ? (
+              <div className="flex flex-col items-center justify-center h-full gap-4 text-zinc-500">
+                <div className="w-8 h-8 border-2 border-amber-400/40 border-t-amber-400 rounded-full animate-spin" />
+                <span style={{ fontFamily: "'JetBrains Mono', monospace" }} className="text-sm">Generating code…</span>
+              </div>
+            ) : codeError ? (
+              <div className="p-6">
+                <div className="border border-red-500/30 bg-red-500/10 rounded-xl p-5 text-red-400 text-sm space-y-3">
+                  <p>{codeError}</p>
+                  <button onClick={() => window.location.reload()} className="px-4 py-2 bg-red-500/20 hover:bg-red-500/30 rounded-lg text-xs font-semibold transition-colors">Retry</button>
+                </div>
+              </div>
+            ) : session?.generatedCode ? (
+              <pre className="p-5 text-[13px] leading-relaxed text-green-300/90 whitespace-pre-wrap break-words overflow-x-auto" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                {session.generatedCode}
+              </pre>
+            ) : (
+              <div className="flex items-center justify-center h-full text-zinc-600 text-sm">No code yet.</div>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Chat Panel */}
+        <div className="w-1/2 flex flex-col overflow-hidden">
+          <div className="px-5 py-3 border-b border-white/5 flex items-center gap-2">
+            <span className="text-zinc-500 text-xs uppercase tracking-wider" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+              AI Examiner
+            </span>
+            {phase === 'interview' && voiceMode === 'voice' && voiceSupported && (
+              <span className={`text-xs ${isRecording ? 'text-red-400 animate-pulse' : 'text-emerald-400/70'}`} title={isRecording ? 'Listening…' : 'Voice mode active'}>🎤</span>
+            )}
+          </div>
+
+          {/* Messages */}
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            {phase === 'reading' && !interviewStarted && (
+              <div className="border border-blue-400/20 bg-blue-400/5 rounded-xl p-5 text-sm text-blue-300/80 leading-relaxed">
+                <p className="font-semibold text-blue-300 mb-2">📖 Study the code carefully.</p>
+                <p>Read through every line. Understand the logic, data flow, and design choices.</p>
+                <p className="mt-2 text-blue-400/60 text-xs">When ready, click <strong>Start Interview</strong> below.</p>
+              </div>
+            )}
+
+            {visibleMessages.map((msg) => (
+              <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                <div
+                  className={`max-w-[85%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
+                    msg.role === 'user'
+                      ? 'bg-amber-400/15 border border-amber-400/25 text-amber-100'
+                      : msg.content.startsWith('💡')
+                      ? 'bg-violet-400/10 border border-violet-400/20 text-violet-200'
+                      : msg.content.startsWith('⚠')
+                      ? 'bg-red-400/10 border border-red-400/20 text-red-300'
+                      : 'bg-white/5 border border-white/8 text-zinc-200'
+                  }`}
+                  style={{ fontFamily: msg.role === 'user' ? "'Syne', sans-serif" : "'JetBrains Mono', monospace", fontSize: '13px' }}
+                >
+                  {msg.role === 'ai' && <div className="text-zinc-500 text-[10px] mb-1 uppercase tracking-widest">Examiner</div>}
+                  <p className="whitespace-pre-wrap">{msg.content}</p>
+                </div>
+              </div>
+            ))}
+
+            {isAiTyping && (
+              <div className="flex justify-start">
+                <div className="bg-white/5 border border-white/8 rounded-xl px-4 py-3">
+                  <div className="flex gap-1">
+                    {[0, 1, 2].map((i) => (
+                      <div key={i} className="w-1.5 h-1.5 rounded-full bg-amber-400/60 animate-bounce" style={{ animationDelay: `${i * 0.15}s` }} />
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          {/* Bottom controls */}
+          <div className="px-5 py-4 border-t border-white/5 bg-[#0a0a0b]">
+            {phase === 'reading' && !interviewStarted && (
+              <button
+                onClick={handleStartInterview}
+                disabled={!session?.generatedCode || isAiTyping}
+                className="w-full py-3.5 bg-amber-400 hover:bg-amber-300 disabled:bg-amber-400/30 disabled:cursor-not-allowed text-black font-black rounded-xl transition-all duration-200 text-sm tracking-widest"
+                style={{ fontFamily: "'JetBrains Mono', monospace" }}
+              >
+                START INTERVIEW →
+              </button>
+            )}
+
+            {phase === 'interview' && (
+              <div className="space-y-3">
+                {voiceSupported ? (
+                  <div className="flex justify-end">
+                    <button
+                      onClick={() => setVoiceMode((m) => (m === 'voice' ? 'text' : 'voice'))}
+                      disabled={isAiTyping || isRecording}
+                      className="text-xs px-3 py-1.5 rounded-lg border border-white/10 text-zinc-400 hover:text-amber-400 hover:border-amber-400/30 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                      style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    >
+                      {voiceMode === 'voice' ? '⌨️ Switch to typing' : '🎤 Switch to voice'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-amber-400/70 text-xs px-1" style={{ fontFamily: "'JetBrains Mono', monospace" }}>Voice not supported in this browser — please type.</div>
+                )}
+
+                {showVoiceUI ? (
+                  <div className="flex flex-col items-center gap-2">
+                    <div className="text-zinc-400 text-xs italic px-2 text-center min-h-[1rem]" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      {isRecording ? (interimTranscript || 'Listening…') : '\u00A0'}
+                    </div>
+                    <button
+                      type="button"
+                      onMouseDown={startRecording}
+                      onMouseUp={stopRecording}
+                      onMouseLeave={stopRecording}
+                      onTouchStart={(e) => { e.preventDefault(); startRecording(); }}
+                      onTouchEnd={(e) => { e.preventDefault(); stopRecording(); }}
+                      disabled={isAiTyping}
+                      className={`w-full py-3.5 rounded-xl font-black text-sm tracking-widest transition-all duration-200 select-none ${
+                        isRecording ? 'bg-red-500 text-white' : 'bg-amber-400 hover:bg-amber-300 text-black disabled:bg-amber-400/30 disabled:cursor-not-allowed'
+                      }`}
+                      style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    >
+                      {isRecording ? '🔴 LISTENING — RELEASE TO SEND' : '🎤 HOLD TO SPEAK'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex gap-3">
+                    <textarea
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); } }}
+                      placeholder="Type your answer… (Enter to send)"
+                      rows={3}
+                      disabled={isAiTyping}
+                      className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm text-zinc-200 placeholder-zinc-600 resize-none focus:outline-none focus:border-amber-400/40 disabled:opacity-50 transition-colors"
+                      style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    />
+                    <button
+                      onClick={handleSend}
+                      disabled={!chatInput.trim() || isAiTyping}
+                      className="px-5 bg-amber-400 hover:bg-amber-300 disabled:bg-amber-400/30 disabled:cursor-not-allowed text-black font-black rounded-xl transition-colors text-lg"
+                    >
+                      ↑
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {['bug', 'prompt'].includes(phase) && (
+              <div className="flex gap-3">
+                <textarea
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); } }}
+                  placeholder={phase === 'bug' ? 'List all bugs you found… (Enter to send)' : 'Write your AI debugging prompt… (Enter to send)'}
+                  rows={3}
+                  disabled={isAiTyping}
+                  className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm text-zinc-200 placeholder-zinc-600 resize-none focus:outline-none focus:border-amber-400/40 disabled:opacity-50 transition-colors"
+                  style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                />
+                <button
+                  onClick={handleSend}
+                  disabled={!chatInput.trim() || isAiTyping}
+                  className="px-5 bg-amber-400 hover:bg-amber-300 disabled:bg-amber-400/30 disabled:cursor-not-allowed text-black font-black rounded-xl transition-colors text-lg"
+                >
+                  ↑
+                </button>
+              </div>
+            )}
+
+            {phase === 'complete' && (
+              <button
+                onClick={() => router.push('/scorecard')}
+                className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-400 text-black font-black rounded-xl transition-colors text-sm tracking-widest"
+                style={{ fontFamily: "'JetBrains Mono', monospace" }}
+              >
+                VIEW REPORT CARD →
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+forntpage 5-7-26
+
+
+
+'use client';
+
+/**
+ * components/FrontPage.tsx
+ * Landing page for session configuration.
+ * Only change from previous version: preview cards now reflect the
+ * single case-study rubric instead of the old 3-phase labels.
+ */
+
+import { useState, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
+import { Language, Difficulty, SessionConfig } from '../types';
+import { TOPICS_BY_LANGUAGE, CASE_STUDY_RUBRIC } from '../constants/topics';
+import { useSession } from '../context/SessionContext';
+import { saveConfig } from '../lib/storage';
+
+const LANGUAGES: Language[] = ['Java', 'Python', 'JavaScript', 'TypeScript', 'C++', 'C'];
+const DIFFICULTIES: Difficulty[] = ['Easy', 'Medium', 'Hard'];
+
+const DIFF_COLORS: Record<Difficulty, string> = {
+  Easy: 'border-emerald-500 text-emerald-400',
+  Medium: 'border-amber-500 text-amber-400',
+  Hard: 'border-red-500 text-red-400',
+};
+
+const DIFF_BG: Record<Difficulty, string> = {
+  Easy: 'bg-emerald-500/20',
+  Medium: 'bg-amber-500/20',
+  Hard: 'bg-red-500/20',
+};
+
+export default function FrontPage() {
+  const router = useRouter();
+  const { setConfig } = useSession();
+
+  const [language, setLanguage] = useState<Language | null>(null);
+  const [difficulty, setDifficulty] = useState<Difficulty | null>(null);
+  const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
+  const [error, setError] = useState('');
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => { setMounted(true); }, []);
+
+  useEffect(() => {
+    setSelectedTopics([]);
+  }, [language]);
+
+  const availableTopics = language ? TOPICS_BY_LANGUAGE[language] : [];
+
+  const toggleTopic = (topic: string) => {
+    setSelectedTopics((prev) =>
+      prev.includes(topic) ? prev.filter((t) => t !== topic) : [...prev, topic],
+    );
+    setError('');
+  };
+
+  const handleGenerate = () => {
+    if (!language) return setError('Please select a programming language.');
+    if (!difficulty) return setError('Please select a difficulty level.');
+    if (selectedTopics.length === 0)
+      return setError('Please select at least one topic.');
+
+    const config: SessionConfig = { language, difficulty, topics: selectedTopics };
+    setConfig(config);
+    saveConfig(config);
+    router.push('/practice');
+  };
+
+  if (!mounted) return null;
+
+  return (
+    <div className="min-h-screen bg-[#0a0a0b] text-white relative overflow-hidden" style={{ fontFamily: "'Syne', sans-serif" }}>
+      <div
+        className="absolute inset-0 opacity-[0.04]"
+        style={{
+          backgroundImage:
+            'linear-gradient(#f59e0b 1px, transparent 1px), linear-gradient(90deg, #f59e0b 1px, transparent 1px)',
+          backgroundSize: '48px 48px',
+        }}
+      />
+
+      <div className="absolute top-[-200px] left-[-200px] w-[600px] h-[600px] rounded-full bg-amber-500/5 blur-[120px] pointer-events-none" />
+      <div className="absolute bottom-[-200px] right-[-200px] w-[500px] h-[500px] rounded-full bg-amber-500/4 blur-[100px] pointer-events-none" />
+
+      <header className="relative z-10 flex items-center justify-between px-8 py-5 border-b border-white/5">
+        <div className="text-amber-400 font-bold tracking-widest text-sm uppercase" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+          {'>'} AI_CODE_INTERVIEW
+        </div>
+        <div className="text-zinc-600 text-xs" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+          v2.0.0
+        </div>
+      </header>
+
+      <main className="relative z-10 max-w-3xl mx-auto px-6 py-16">
+        <div className="mb-14 text-center">
+          <div
+            className="inline-block text-amber-400/60 text-xs tracking-[0.3em] uppercase mb-4 border border-amber-400/20 px-3 py-1 rounded-sm"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            Assessment Platform
+          </div>
+          <h1 className="text-5xl font-black leading-tight mb-4 tracking-tight" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+            AI Code{' '}
+            <span className="text-amber-400">Understanding</span>
+            <br />
+            Case Study
+          </h1>
+          <p className="text-zinc-400 text-lg max-w-xl mx-auto leading-relaxed">
+            Practice like a real developer — debug a real scenario, reason
+            it out with an AI mentor, and submit your fix.
+          </p>
+        </div>
+
+        <div className="bg-white/[0.03] border border-white/10 rounded-2xl p-8 space-y-10 backdrop-blur-sm">
+
+          <section>
+            <SectionLabel index="01" label="Programming Language" />
+            <div className="grid grid-cols-3 gap-3 mt-4">
+              {LANGUAGES.map((lang) => (
+                <button
+                  key={lang}
+                  onClick={() => setLanguage(lang)}
+                  className={`
+                    px-4 py-3 rounded-lg border text-sm font-medium transition-all duration-200
+                    ${language === lang
+                      ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                      : 'border-white/10 text-zinc-400 hover:border-white/30 hover:text-white'}
+                  `}
+                  style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                >
+                  {lang}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <section>
+            <SectionLabel index="02" label="Difficulty Level" />
+            <div className="grid grid-cols-3 gap-3 mt-4">
+              {DIFFICULTIES.map((d) => (
+                <button
+                  key={d}
+                  onClick={() => setDifficulty(d)}
+                  className={`
+                    px-4 py-3 rounded-lg border text-sm font-semibold transition-all duration-200
+                    ${difficulty === d
+                      ? `${DIFF_BG[d]} ${DIFF_COLORS[d]}`
+                      : 'border-white/10 text-zinc-400 hover:border-white/30 hover:text-white'}
+                  `}
+                >
+                  {d}
+                  <DifficultyMeta d={d} active={difficulty === d} />
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <section>
+            <SectionLabel
+              index="03"
+              label={`Topics${language ? ` — ${language}` : ''}`}
+              note={selectedTopics.length > 0 ? `${selectedTopics.length} selected` : 'select all that apply'}
+            />
+            {!language ? (
+              <p className="mt-4 text-zinc-600 text-sm italic" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                ← Select a language first
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2 mt-4">
+                {availableTopics.map((topic) => (
+                  <button
+                    key={topic}
+                    onClick={() => toggleTopic(topic)}
+                    className={`
+                      px-3 py-1.5 rounded-md border text-xs font-medium transition-all duration-150
+                      ${selectedTopics.includes(topic)
+                        ? 'border-amber-400/60 bg-amber-400/10 text-amber-300'
+                        : 'border-white/10 text-zinc-500 hover:border-white/25 hover:text-zinc-300'}
+                    `}
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    {selectedTopics.includes(topic) ? '✓ ' : ''}{topic}
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {error && (
+            <div className="text-red-400 text-sm border border-red-400/30 bg-red-400/10 px-4 py-3 rounded-lg" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+              ⚠ {error}
+            </div>
+          )}
+
+          <button
+            onClick={handleGenerate}
+            className="w-full py-4 bg-amber-400 hover:bg-amber-300 text-black font-black text-lg rounded-xl transition-all duration-200 tracking-wide shadow-[0_0_40px_rgba(251,191,36,0.2)] hover:shadow-[0_0_60px_rgba(251,191,36,0.35)]"
+            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+          >
+            GENERATE PRACTICE SESSION →
+          </button>
+
+          {/* Rubric preview — now reflects the single case-study scoring */}
+          <div className="grid grid-cols-3 gap-3 pt-2">
+            {CASE_STUDY_RUBRIC.map((item) => (
+              <div key={item.id} className="border border-white/5 rounded-lg p-3 text-center space-y-1">
+                <div className="text-xl">{item.icon}</div>
+                <div className="text-zinc-400 text-xs leading-tight">{item.label}</div>
+                <div className="text-amber-400 text-xs" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                  10 pts
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function SectionLabel({ index, label, note }: { index: string; label: string; note?: string }) {
+  return (
+    <div className="flex items-baseline gap-3">
+      <span className="text-amber-400/50 text-xs" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+        {index}
+      </span>
+      <span className="text-white font-semibold text-sm uppercase tracking-wider">{label}</span>
+      {note && (
+        <span className="text-zinc-600 text-xs ml-auto" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+          {note}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function DifficultyMeta({ d, active }: { d: Difficulty; active: boolean }) {
+  const meta: Record<Difficulty, string> = {
+    Easy: '15–25 lines',
+    Medium: '30–50 lines',
+    Hard: '100–200 lines', // unchanged
+  };
+  return (
+    <div className={`text-[10px] mt-0.5 ${active ? 'opacity-80' : 'opacity-40'}`} style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+      {meta[d]}
+    </div>
+  );
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/**
+ * types/testPortal.ts
+ *
+ * Types for the NEW Test Portal feature (Create Test / Take Test / Analysis).
+ * Kept in its own file so the existing types.ts (used by the student
+ * practice flow) is never touched.
+ */
+
+import { Language, Difficulty } from '.';
+
+export type TopicCategory = 'Academic' | 'Industrial';
+
+// ─────────────────────────────────────────────
+//  tests table row
+// ─────────────────────────────────────────────
+
+export interface TestRecord {
+  id?: string;
+  test_code: string;
+  language: Language;
+  difficulty: Difficulty;
+  topics: string[];
+  topic_category: TopicCategory;
+  member_count: number;
+  test_date: string; // 'YYYY-MM-DD' — the ONE day this test can be taken
+  generated_code: string;
+  case_study_question: string;
+  created_at?: string;
+}
+
+// ─────────────────────────────────────────────
+//  submissions table row (one per student who takes the test)
+// ─────────────────────────────────────────────
+
+export interface SubmissionRecord {
+  id?: string;
+  test_code: string;
+  student_name: string;
+  student_email?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  understanding_score?: number | null;
+  bug_id_score?: number | null;
+  debug_quality_score?: number | null;
+  total_score?: number | null;
+  evaluation?: unknown;
+  messages?: unknown;
+  created_at?: string;
+}
+
+
+
+
+
+
+/**
+ * lib/storage.ts
+ * Thin wrapper around sessionStorage for session persistence.
+ *
+ * WHY sessionStorage (not localStorage)?
+ * - localStorage  → survives refresh, survives closing tab → data persists across devices/visits ❌
+ * - sessionStorage → lives only while the tab is open → refresh clears it ✅
+ */
+
+import { SessionRecord } from '../types';
+
+const SESSION_KEY = 'ai_code_interview_session';
+const CONFIG_KEY = 'ai_code_interview_config';
+
+// Current schema version. Bump this whenever SessionRecord's shape changes
+// in a way that's incompatible with previously-stored sessions, so stale
+// sessions from an older app version are discarded instead of crashing
+// the app on load.
+const SCHEMA_VERSION = 2;
+const VERSION_KEY = 'ai_code_interview_schema_version';
+
+function isCurrentSchema(): boolean {
+  try {
+    return sessionStorage.getItem(VERSION_KEY) === String(SCHEMA_VERSION);
+  } catch {
+    return false;
+  }
+}
+
+function markCurrentSchema(): void {
+  try {
+    sessionStorage.setItem(VERSION_KEY, String(SCHEMA_VERSION));
+  } catch {
+    // no-op
+  }
+}
+
+// Minimal structural guard — checks the fields unique to the new
+// CaseStudy-based SessionRecord shape are present.
+function looksLikeCurrentSession(obj: any): obj is SessionRecord {
+  return (
+    obj &&
+    typeof obj === 'object' &&
+    'caseStudyQuestion' in obj &&
+    'companionActive' in obj &&
+    'finalAnswerSubmitted' in obj &&
+    'evaluation' in obj
+  );
+}
+
+// ─────────────────────────────────────────────
+//  Session
+// ─────────────────────────────────────────────
+
+export function saveSession(session: SessionRecord): void {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    markCurrentSchema();
+  } catch {
+    console.warn('sessionStorage write failed – storage may be full.');
+  }
+}
+
+export function loadSession(): SessionRecord | null {
+  try {
+    if (!isCurrentSchema()) {
+      // Stale session from a previous app version — discard rather than
+      // risk crashing on a shape mismatch.
+      clearSession();
+      return null;
+    }
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!looksLikeCurrentSession(parsed)) {
+      clearSession();
+      return null;
+    }
+    return parsed as SessionRecord;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSession(): void {
+  sessionStorage.removeItem(SESSION_KEY);
+}
+
+// ─────────────────────────────────────────────
+//  Config (language / difficulty / topics)
+// ─────────────────────────────────────────────
+
+export function saveConfig(config: object): void {
+  try {
+    sessionStorage.setItem(CONFIG_KEY, JSON.stringify(config));
+  } catch {
+    console.warn('sessionStorage write failed.');
+  }
+}
+
+export function loadConfig<T>(): T | null {
+  try {
+    const raw = sessionStorage.getItem(CONFIG_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function clearConfig(): void {
+  sessionStorage.removeItem(CONFIG_KEY);
+}
+
+// ─────────────────────────────────────────────
+//  Full clear (end of session)
+// ─────────────────────────────────────────────
+
+export function clearAll(): void {
+  clearSession();
+  clearConfig();
+}
+
+
+'use client';
+
+/**
+ * components/caseStudy.tsx
+ * Replaces the old components/examiner.tsx.
+ * Responsible only for generating and posting the single case-study
+ * question. Final-answer submission/grading lives in useCompanion
+ * (components/companion.tsx) since that's the actual trigger point now.
+ */
+
+import { useCallback } from 'react';
+import { useSession } from '../context/SessionContext';
+import { generateCaseStudyQuestion } from '../lib/gemini';
+
+export interface CaseStudyReturn {
+  beginCaseStudy: () => Promise<string>;
+}
+
+export function useCaseStudy(): CaseStudyReturn {
+  const { session, addMessage, setCaseStudyQuestion } = useSession();
+
+  const beginCaseStudy = useCallback(async (): Promise<string> => {
+    if (!session) throw new Error('No active session.');
+
+    const question = await generateCaseStudyQuestion(
+      session.generatedCode,
+      session.language,
+      session.level,
+      session.topics,
+    );
+
+    setCaseStudyQuestion(question);
+    addMessage({ role: 'ai', content: question, phase: 'case_study' });
+
+    return question;
+  }, [session, addMessage, setCaseStudyQuestion]);
+
+  return { beginCaseStudy };
+}
+
+/**
+ * lib/supabaseClient.ts
+ *
+ * Single shared Supabase client for the Test Portal feature
+ * (Create Test / Take Test / Analysis). This is NEW — it does not
+ * replace or touch lib/storage.ts, which the existing student flow
+ * (FrontPage/PracticePage/ScoreCardPage) keeps using for local storage.
+ *
+ * Requires these env vars (add to .env.local, and to your Netlify/Vercel
+ * project env settings for production):
+ *
+ *   NEXT_PUBLIC_SUPABASE_URL=https://mzuscahpgjuvivlgkxjz.supabase.co
+ *   NEXT_PUBLIC_SUPABASE_ANON_KEY=<your anon key>
+ *
+ * Both are safe to expose to the browser — the anon key only grants
+ * whatever the Row Level Security policies allow (see sql/test_portal_schema.sql).
+ */
+
+import { createClient } from '@supabase/supabase-js';
+
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL as string;
+const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY as string;
+
+if (!supabaseUrl || !supabaseAnonKey) {
+  // Don't throw at import time (would crash the whole app in dev before
+  // env vars are set) — just warn loudly so it's obvious why Test Portal
+  // calls are failing.
+  console.warn(
+    '[Test Portal] Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY. ' +
+    'Test Portal features (Create/Take/Analysis) will not work until these are set in .env.local.',
+  );
+}
+
+export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+
+
+import { CASE_STUDY_STYLE_EXAMPLES } from '../constants/topics';
+
+// Shared serial queue — all API calls chain sequentially onto this promise
+let callQueue = Promise.resolve();
+const MIN_INTERVAL_MS = 2000; // 2-second safe pacing window between calls
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Bulletproof JSON extractor to prevent Gemini formatting crashes.
+// JSON is expected to be the LAST thing in the response. We walk backward
+// from the last '}' and balance braces to find its true matching '{' —
+// this prevents code blocks (e.g. Python f-strings with their own { })
+// appearing earlier in the response from corrupting the slice.
+function extractJSON(text: string) {
+  try {
+    const cleaned = text.trim();
+
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (lastBrace === -1) throw new Error('No JSON object found in response');
+
+    let depth = 0;
+    let start = -1;
+    for (let i = lastBrace; i >= 0; i--) {
+      if (cleaned[i] === '}') depth++;
+      else if (cleaned[i] === '{') {
+        depth--;
+        if (depth === 0) { start = i; break; }
+      }
+    }
+    if (start === -1) throw new Error('No balanced JSON object found in response');
+
+    return JSON.parse(cleaned.substring(start, lastBrace + 1));
+  } catch (error) {
+    console.error('Gemini Parsing Error. Raw Text:', text);
+    throw error;
+  }
+}
+
+async function callGemini(body: any): Promise<string> {
+  const result = callQueue.then(async () => {
+    const res = await fetch('/api/gemini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const data = await res.json();
+
+    if (!res.ok) {
+      const reason = data?.error?.message ?? data?.error ?? 'Unknown error';
+      throw new Error(`Gemini request failed: ${reason}`);
+    }
+
+    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    if (!text) {
+      console.error('Empty Gemini response. Full data:', JSON.stringify(data));
+      throw new Error('Empty response from Gemini');
+    }
+
+    await sleep(MIN_INTERVAL_MS);
+    return text;
+  });
+
+  callQueue = result.catch(async () => {
+    await sleep(MIN_INTERVAL_MS);
+  });
+
+  return result;
+}
+
+// Calls Gemini and parses JSON, auto-retrying the call ONCE if parsing fails.
+async function callGeminiForJSON(body: any): Promise<any> {
+  const firstText = await callGemini(body);
+  try {
+    return extractJSON(firstText);
+  } catch {
+    console.warn('JSON parse failed — retrying Gemini call once.');
+    const secondText = await callGemini(body);
+    return extractJSON(secondText);
+  }
+}
+
+const BUG_COUNT_BY_DIFFICULTY: Record<string, { min: number; max: number }> = {
+  Easy: { min: 2, max: 3 },
+  Medium: { min: 3, max: 5 },
+  Hard: { min: 5, max: 7 },
+};
+
+// ─── Bug STYLE per difficulty (NEW) ─────────────────────────────────────────
+// This does NOT change how many bugs are hidden (BUG_COUNT_BY_DIFFICULTY
+// above is untouched). It only tells the AI what KIND of flaw to hide,
+// so Easy/Medium/Hard feel qualitatively different, not just longer/shorter.
+const BUG_STYLE_BY_DIFFICULTY: Record<string, string> = {
+  Easy: 'The bug(s) must be SUBTLE and SNEAKY — a small mechanical slip-up (e.g. wrong operator, off-by-one, swapped variable) that is easy to skim past, NOT something conceptually hard to understand once spotted.',
+  Medium: 'The bug(s) must be CONCEPTUALLY HARDER — a sequencing/ordering mistake or a wrong assumption about data flow (e.g. doing step A before verifying step B) that takes real tracing through the logic to catch, even though the code itself is short.',
+  Hard: 'The bug(s) must be BOTH subtle (easy to miss on a read-through) AND conceptually hard (e.g. race conditions, concurrency issues, multi-actor timing problems, or systemic design flaws) — the kind of issue that only shows up under real-world load or edge-case timing.',
+};
+
+// ─── Case study QUESTION length per difficulty (NEW) ────────────────────────
+// Only controls how long the scenario paragraph is. The final "write a
+// rebuild prompt" instruction line is unchanged and always added, for all
+// difficulties.
+const QUESTION_LENGTH_BY_DIFFICULTY: Record<string, string> = {
+  Easy: 'ONE short sentence (max 2 sentences)',
+  Medium: 'ONE short paragraph (2 sentences)',
+  Hard: 'ONE short paragraph (2-4 sentences)',
+};
+
+// ─── Code Generation ────────────────────────────────────────────────────────
+
+export async function generateCode(
+  language: string,
+  difficulty: string,
+  topics: string[],
+  scenario: string,
+  lineBounds: { min: number; max: number },
+): Promise<string> {
+  const bugCount = BUG_COUNT_BY_DIFFICULTY[difficulty] ?? { min: 2, max: 4 };
+  const bugStyle = BUG_STYLE_BY_DIFFICULTY[difficulty] ?? BUG_STYLE_BY_DIFFICULTY.Hard;
+
+  return callGemini({
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text: `Generate a realistic, professional-quality ${language} code snippet for a "${scenario}" system.
+Language: ${language}
+Difficulty: ${difficulty}
+Topics to demonstrate: ${topics.join(', ')}
+Length: ${lineBounds.min}-${lineBounds.max} lines
+
+CRITICAL BUG RULES: The code MUST compile/run with zero syntax errors. Hide exactly ${bugCount.min}-${bugCount.max} logic/design bugs naturally inside the code. ${bugStyle} Output ONLY raw code.`,
+          },
+        ],
+      },
+    ],
+  });
+}
+
+// ─── Case Study Question Generation ─────────────────────────────────────────
+
+/**
+ * Generates ONE case-study-style question referencing the bug(s) actually
+ * hidden in `code`. Uses CASE_STUDY_STYLE_EXAMPLES purely as tone/style
+ * few-shot references — the AI must write a fresh scenario, never copy
+ * the examples verbatim.
+ */
+export async function generateCaseStudyQuestion(
+  code: string,
+  language: string,
+  difficulty: string,
+  topics: string[],
+): Promise<string> {
+  const questionLength = QUESTION_LENGTH_BY_DIFFICULTY[difficulty] ?? QUESTION_LENGTH_BY_DIFFICULTY.Hard;
+
+  const promptText = `You are designing a single case-study debugging question for a ${difficulty}-level ${language} assessment on topics: ${topics.join(', ')}.
+
+Here is the code the student will be shown:
+${code}
+
+STYLE REFERENCE ONLY (do not copy these, write a fresh one in this tone, tied to THIS code's actual bug):
+${CASE_STUDY_STYLE_EXAMPLES.map((e, i) => `${i + 1}. ${e}`).join('\n')}
+
+INSTRUCTIONS:
+- Write ${questionLength} describing a realistic production scenario where this code's actual hidden flaw causes a real-world problem.
+- Do NOT reveal what the bug is or where it is. Only describe the symptom/impact, exactly like the style references.
+- End with an instruction like "Find it." or "Find the flaw."
+- After that, add ONE final line, on its own, instructing the student to also write a detailed prompt to reconstruct the entire program from scratch without fail (i.e. a prompt detailed enough that an AI or developer could rebuild the whole program correctly, bug-free, from that prompt alone).
+- Output ONLY the question paragraph (plus that final line) as plain text. No JSON, no markdown, no preamble.`;
+
+
+  const text = await callGemini({ contents: [{ role: 'user', parts: [{ text: promptText }] }] });
+  return text.trim();
+}
+
+// ─── AI Companion (Socratic Mentor) ─────────────────────────────────────────
+
+const COMPANION_SYSTEM_RULE = `You are "The Inspector" — a senior engineer mentoring a junior developer who is debugging a piece of code with a hidden flaw.
+
+HARD RULE: You cannot answer a debugging question, give a hint about the bug, or reveal any fix until the student has explained their current understanding of the code's data flow in their own words. If they haven't done this yet, do not help — instead, make them read the code and explain it, or ask a guiding question that nudges them toward articulating that understanding themselves.
+
+STYLE RULES:
+- Never write or output the fixed code yourself. Never state the bug outright.
+- Ask pointed, Socratic questions that point at the relevant line/logic without naming the flaw.
+- If the student asks you to "just give the answer," firmly redirect them back to reasoning it out, in the voice of a senior engineer protecting their own growth (e.g. "If I write it, production belongs to me, not you.").
+- If the student is guessing randomly without reading the code, stop them and make them trace the actual data flow.
+- If the student seems fatigued or stuck, be encouraging, but still anchor them to one small, concrete next step in the code rather than giving the answer.
+- Keep responses concise (2-4 sentences), conversational, mentor-like — not a lecture.`;
+
+export interface CompanionTurnResult {
+  reply: string;
+  understandingDemonstrated: boolean;
+}
+
+/**
+ * One turn of the Socratic Companion conversation.
+ * `understandingDemonstrated` is true only once the AI judges the student
+ * has actually articulated relevant data-flow understanding in THIS or a
+ * prior turn — this signal feeds into companionGateRespected at scoring time.
+ */
+export async function continueCompanion(
+  code: string,
+  language: string,
+  companionHistory: { role: 'ai' | 'user'; content: string }[],
+  studentMessage: string,
+): Promise<CompanionTurnResult> {
+  const promptText = `${COMPANION_SYSTEM_RULE}
+
+Language: ${language}
+Code:
+${code}
+
+Conversation so far:
+${JSON.stringify(companionHistory.slice(-10), null, 2)}
+
+Student's latest message: "${studentMessage}"
+
+Respond as The Inspector following the HARD RULE above.
+
+RETURN ONLY VALID JSON:
+{
+  "reply": "<string - your in-character response to the student>",
+  "understandingDemonstrated": <boolean - true only if the student has now clearly explained relevant data flow / understanding, false otherwise>
+}`;
+
+  const parsed = await callGeminiForJSON({ contents: [{ role: 'user', parts: [{ text: promptText }] }] });
+  return { reply: parsed.reply, understandingDemonstrated: !!parsed.understandingDemonstrated };
+}
+
+// ─── Final Evaluation ───────────────────────────────────────────────────────
+
+export interface CaseStudyEvalResult {
+  understandingScore: number;
+  bugIdScore: number;
+  debugQualityScore: number;
+  strengths: string[];
+  weaknesses: string[];
+  expertAnswer: string;
+  companionGateRespected: boolean;
+  companionTranscriptSummary: string;
+}
+
+/**
+ * Single grading call. Takes the full Companion transcript (so the AI can
+ * judge whether the understanding-first gate was actually respected) plus
+ * the student's final submitted answer/fix-prompt.
+ */
+export async function evaluateCaseStudy(
+  code: string,
+  language: string,
+  caseStudyQuestion: string,
+  companionTranscript: { role: 'ai' | 'user'; content: string }[],
+  finalAnswer: string,
+): Promise<CaseStudyEvalResult> {
+  const transcriptText = companionTranscript.length
+    ? companionTranscript.map((m) => `${m.role}: ${m.content}`).join('\n')
+    : '(Student did not use the AI Companion.)';
+
+  const promptText = `Evaluate this student's full debugging session.
+
+Language: ${language}
+Code:
+${code}
+
+Case Study Question Given:
+${caseStudyQuestion}
+
+AI Companion Conversation Transcript (mentor chat, NOT the final answer):
+${transcriptText}
+
+Student's Final Answer (their submitted fix / fix-prompt):
+${finalAnswer}
+
+SCORE ON THESE 3 CRITERIA, each 0-10 (NOT 0-100):
+1. understandingScore — Did the student demonstrate real understanding of the code's data flow, BEFORE asking for help, in the Companion transcript (if used)? If they used the Companion and tried to skip straight to "just give me the answer" without explaining their understanding first, that should lower this score. If they didn't use the Companion at all, judge their understanding purely from how clearly the final answer reflects correct comprehension of the code.
+2. bugIdScore — Did the final answer correctly identify the actual hidden bug/flaw in the code?
+3. debugQualityScore — Is the proposed fix correct, complete, and would it NOT break any other existing logic in the system?
+
+Also determine companionGateRespected: true only if the student used the Companion AND genuinely explained their understanding before receiving guidance (or if they didn't need the Companion at all because their final answer was already excellent). False if they tried to bypass the gate by demanding answers without reasoning.
+
+Write companionTranscriptSummary: a short (1-2 sentence) neutral summary of how the Companion conversation went, for display on the scorecard.
+
+RETURN ONLY VALID JSON:
+{
+  "understandingScore": <number 0-10>,
+  "bugIdScore": <number 0-10>,
+  "debugQualityScore": <number 0-10>,
+  "strengths": ["<string>"],
+  "weaknesses": ["<string>"],
+  "expertAnswer": "<string - the ideal fix/prompt with reasoning>",
+  "companionGateRespected": <boolean>,
+  "companionTranscriptSummary": "<string>"
+}`;
+
+  const parsed = await callGeminiForJSON({ contents: [{ role: 'user', parts: [{ text: promptText }] }] });
+  return {
+    understandingScore: parsed.understandingScore,
+    bugIdScore: parsed.bugIdScore,
+    debugQualityScore: parsed.debugQualityScore,
+    strengths: parsed.strengths ?? [],
+    weaknesses: parsed.weaknesses ?? [],
+    expertAnswer: parsed.expertAnswer ?? '',
+    companionGateRespected: !!parsed.companionGateRespected,
+    companionTranscriptSummary: parsed.companionTranscriptSummary ?? '',
+  };
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+create testpage ==>
+
+
+'use client';
+
+import { useState } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  fetchTestByCode,
+  isTestDateValid,
+  countSubmissionsByTestCode,
+} from '../../../lib/testPortal';
+
+export default function TakeTestPage() {
+  const router = useRouter();
+  const [studentName, setStudentName] = useState('');
+  const [testCode, setTestCode] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const onStart = async () => {
+    const name = studentName.trim();
+    const code = testCode.trim();
+
+    if (!name || name.length < 2) {
+      setError('Please enter a valid name (min 2 characters).');
+      return;
+    }
+    
+    if (!code) {
+      setError('Please enter room ID / test code.');
+      return;
+    }
+
+    setError('');
+    setLoading(true);
+
+    try {
+      const test = await fetchTestByCode(code);
+      if (!test) {
+        setError('Invalid code.');
+        return;
+      }
+
+      if (!isTestDateValid(test.test_date)) {
+        setError(`This test is only available on ${test.test_date}.`);
+        return;
+      }
+
+      const submittedCount = await countSubmissionsByTestCode(test.test_code);
+      if (submittedCount >= test.member_count) {
+        setError('This test is already full. Please contact the test creator.');
+        return;
+      }
+
+      sessionStorage.setItem(
+        'test_portal_student',
+        JSON.stringify({
+          studentName: name,
+          testCode: test.test_code,
+          startedAt: new Date().toISOString(),
+        })
+      );
+
+      // FIXED: Constructed URL cleanly on a single line to prevent template literal parsing errors
+      const encodedCode = encodeURIComponent(test.test_code);
+      const encodedName = encodeURIComponent(name);
+      router.push(`/test-portal/take/test?mode=test&testCode=${encodedCode}&studentName=${encodedName}`);
+      
+    } catch (e) {
+      setError('Something went wrong while starting the test. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0a0a0b] text-white flex items-center justify-center px-6">
+      <div className="w-full max-w-xl bg-white/[0.03] border border-white/10 rounded-2xl p-8 space-y-6">
+        {/* FIXED: Removed nested quotes in inline style */}
+        <h1 className="text-2xl font-black" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
+          🎓 Take Test
+        </h1>
+
+        <div className="space-y-3">
+          <label className="text-sm text-zinc-300">Name</label>
+          <input
+            value={studentName}
+            onChange={(e) => setStudentName(e.target.value)}
+            placeholder="Enter your name"
+            className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-sm"
+          />
+        </div>
+
+        <div className="space-y-3">
+          <label className="text-sm text-zinc-300">Room ID / Test Code</label>
+          <input
+            value={testCode}
+            onChange={(e) => setTestCode(e.target.value)}
+            placeholder="Enter test code"
+            className="w-full bg-white/5 border border-white/10 rounded-lg px-4 py-3 text-sm uppercase"
+          />
+        </div>
+
+        <div className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-4 text-sm text-amber-100 space-y-2">
+          <p>Instructions:</p>
+          <ul className="list-disc pl-5 space-y-1">
+            <li>Do not try to copy/paste from or into the test page.</li>
+            <li>Do not use any manipulation or unfair practice.</li>
+            <li>You are allowed to use AI Companion for help in understanding.</li>
+          </ul>
+        </div>
+
+        {/* FIXED: Switched to short-circuit evaluation for cleaner parsing */}
+        {error && (
+          <div className="text-red-300 text-sm border border-red-400/30 bg-red-400/10 rounded-lg px-3 py-2">
+            {error}
+          </div>
+        )}
+
+        <button
+          onClick={onStart}
+          disabled={loading}
+          className="w-full py-3 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-black font-black rounded-xl"
+          style={{ fontFamily: 'JetBrains Mono, monospace' }}
+        >
+          {loading ? 'Starting...' : 'PRACTICE →'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+
+
+
+
+
+
+-white/5 border border-white/10 rounded-lg px-4 py-3 text-sm uppercase"
+/>
+{timeLimitPreview !== null && (
+  <p className="text-xs text-amber-300/80 mt-1">
+    ⏱ This test has a {timeLimitPreview}-minute time limit.
+  </p>
+)}
+Nothing else on this page changes — onStart stays exactly as-is.
+
+
+
+
+5. components/PracticePage.tsx (the main one)
+Add new state, near the other useState calls:
+typescriptconst [timeLimitMinutes, setTimeLimitMinutes] = useState<number | null>(null);
+const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
+Add new refs, near the other useRef calls:
+typescriptconst countdownIntervalRef = useRef<NodeJS.Timeout | null>(null);
+const hasAutoSubmittedRef = useRef(false);
+const chatInputRef = useRef(chatInput);
+const isAiTypingRef = useRef(isAiTyping);
+Keep those two refs in sync (add these two small effects near your other useEffects):
+typescriptuseEffect(() => {
+  chatInputRef.current = chatInput;
+}, [chatInput]);
+
+useEffect(() => {
+  isAiTypingRef.current = isAiTyping;
+}, [isAiTyping]);
+Compute a stable storage key (add near the top, with the other const derivations like phase):
+typescriptconst timerStorageKey = `test_timer_started_at_${testCodeParam}_${studentNameParam}`;
+In the init-fetch effect, capture the time limit. Find this line:
+typescriptconsole.log("Supabase Data:", test)
+Add right after it:
+typescriptsetTimeLimitMinutes(test.time_limit_minutes ?? null); // NEW
+In the auto-start effect, start the timer once the case study is shown. Find:
+typescript      } finally {
+        setIsAiTyping(false);
+      }
+    };
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+import { Language, Difficulty } from '.';
+
+export type TopicCategory = 'Academic' | 'Industrial';
+/*
+export interface TestRecord {
+  id?: string;
+  test_code: string;
+  language: Language;
+  difficulty: Difficulty;
+  topics: string[];
+  topic_category: TopicCategory;
+  member_count: number;
+  test_date: string;
+  generated_code: string;
+  case_study_question: string;
+  created_at?: string;
+}
+*/
+
+export interface TestRecord {
+  id?: string;
+  test_code: string;
+  language: Language;
+  difficulty: Difficulty;
+  topics: string[];
+  topic_category: TopicCategory;
+  member_count: number;
+  test_date: string;
+  generated_code: string;
+  case_study_question: string;
+  time_limit_minutes?: number | null; // NEW: minutes allowed to solve the test
+  created_at?: string;
+}
+
+export interface SubmissionRecord {
+  id?: string;
+  test_code: string;
+  student_name: string;
+  student_name_normalized?: string; // NEW for duplicate-safe checks
+  student_email?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  understanding_score?: number | null;
+  bug_id_score?: number | null;
+  debug_quality_score?: number | null;
+  total_score?: number | null;
+  evaluation?: unknown;
+  messages?: unknown;
+  created_at?: string;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+components/Companion.tsx — accept flags, save them
+typescript// UPDATE the import line to also pull in the new type
+import {
+  createSubmission,
+  hasStudentAlreadySubmitted,
+  normalizeStudentName,
+} from '../lib/testPortal';
+import { ProctoringFlags } from '../types/testPortal'; // NEW
+
+// UPDATE the interface
+export interface CompanionReturn {
+  startCompanion: () => void;
+  sendToCompanion: (message: string) => Promise<{ reply: string }>;
+  submitFinalAnswer: (answer: string, proctoringFlags?: ProctoringFlags) => Promise<void>; // CHANGED
+}
+Then update the function itself — only the signature and the createSubmission call change, everything else stays identical:
+typescript  const submitFinalAnswer = useCallback(
+    async (answer: string, proctoringFlags?: ProctoringFlags) => { // CHANGED
+      if (!session) throw new Error('No session');
+
+      // ...unchanged code above stays exactly the same...
+
+      if (isTestMode) {
+        const raw = sessionStorage.getItem('test_portal_student');
+        if (!raw) throw new Error('Missing test session details.');
+
+        const parsed = JSON.parse(raw) as { studentName: string; testCode: string; startedAt?: string };
+        const studentName = (parsed.studentName || '').trim();
+        const testCode = (parsed.testCode || '').trim();
+
+        if (!studentName || !testCode) throw new Error('Missing student/test identity.');
+
+        const duplicate = await hasStudentAlreadySubmitted(testCode, studentName);
+        if (duplicate) throw new Error('You have already submitted this test.');
+
+        await createSubmission({
+          test_code: testCode,
+          student_name: studentName,
+          student_name_normalized: normalizeStudentName(studentName),
+          started_at: parsed.startedAt ?? null,
+          ended_at: new Date().toISOString(),
+          understanding_score: understandingScore,
+          bug_id_score: bugIdScore,
+          debug_quality_score: debugQualityScore,
+          total_score: evaluation.totalScore,
+          evaluation,
+          messages: session.messages,
+          proctoring_flags: proctoringFlags ?? null, // NEW
+        });
+
+        router.push('/test-portal/thank-you');
+      }
+    },
+    [session, addMessage, finaliseSession, isTestMode, router],
+  );
+
+    autoStart();
+  }, [session?.generatedCode, testCodeParam, advancePhase, addMessage]);
+Replace the finally block with:
+typescript      } finally {
+        setIsAiTyping(false);
+        // NEW: start the countdown the moment the case study has been shown
+        // (whether it succeeded or the fallback error message was shown).
+        if (timeLimitMinutes != null && !sessionStorage.getItem(timerStorageKey)) {
+          sessionStorage.setItem(timerStorageKey, new Date().toISOString());
+        }
+      }
+    };
+
+    autoStart();
+  }, [session?.generatedCode, testCodeParam, advancePhase, addMessage, timeLimitMinutes, timerStorageKey]);
+Add the auto-submit handler (place it near processFinalAnswer, after it):
+typescriptconst handleTimeUp = useCallback(async () => {
+  if (!session) return;
+  const trimmed = chatInputRef.current.trim();
+
+  setIsAiTyping(true);
+  setSubmitError('');
+
+  try {
+    addMessage({
+      role: 'ai',
+      content: '⏱ Time is up! Submitting your final answer automatically…',
+      phase: 'case_study',
+    });
+
+    await companion.submitFinalAnswer(trimmed); // same flow as manual submit — saves chat + score, redirects to thank-you
+
+    setChatInput('');
+    setPendingFinalAnswer('');
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : 'Something went wrong while auto-submitting your answer.';
+
+    setPendingFinalAnswer(trimmed);
+    setSubmitError(message);
+
+    addMessage({
+      role: 'ai',
+      content: `⚠ Auto-submission failed: ${message} Tap "Retry Submission" below to try again.`,
+      phase: 'case_study',
+    });
+  } finally {
+    setIsAiTyping(false);
+  }
+}, [session, companion, addMessage]);
+Add the countdown ticking effect (place it near the other timer-related useEffect, right after the existing elapsed timer effect):
+typescriptuseEffect(() => {
+  if (timeLimitMinutes == null) return; // this test has no time limit — do nothing
+
+  const tick = () => {
+    const startedAtRaw = sessionStorage.getItem(timerStorageKey);
+    if (!startedAtRaw) return; // case study not shown yet, timer hasn't actually started
+
+    const startedAt = new Date(startedAtRaw).getTime();
+    const totalSeconds = timeLimitMinutes * 60;
+    const elapsedSinceStart = Math.floor((Date.now() - startedAt) / 1000);
+    const remaining = Math.max(0, totalSeconds - elapsedSinceStart);
+
+    setRemainingSeconds(remaining);
+
+    if (remaining <= 0 && !hasAutoSubmittedRef.current && !isAiTypingRef.current) {
+      hasAutoSubmittedRef.current = true;
+      if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+      handleTimeUp();
+    }
+  };
+
+  tick(); // run immediately (catches an already-expired timer on refresh)
+  countdownIntervalRef.current = setInterval(tick, 1000);
+
+  return () => {
+    if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+  };
+}, [timeLimitMinutes, timerStorageKey, handleTimeUp]);
+Add the warning badge in the header. Find:
+tsx      <header className="flex items-center justify-between px-6 py-1.5 border-b border-white/5 bg-[#0a0a0b] z-20 flex-shrink-0">
+        <div className="text-xs text-zinc-500" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+          TEST MODE
+        </div>
+        {antiCopyMessage ? (
+          <div className="text-xs text-red-300 border border-red-400/20 bg-red-400/10 rounded px-2 py-1">
+            {antiCopyMessage}
+          </div>
+        ) : (
+          <div />
+        )}
+      </header>
+Replace with:
+tsx      <header className="flex items-center justify-between px-6 py-1.5 border-b border-white/5 bg-[#0a0a0b] z-20 flex-shrink-0">
+        <div className="text-xs text-zinc-500" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+          TEST MODE
+        </div>
+        <div className="flex items-center gap-3">
+          {remainingSeconds !== null && remainingSeconds <= 5 * 60 && (
+            <div
+              className="text-xs font-bold text-red-300 border border-red-400/30 bg-red-400/10 rounded px-2 py-1 tabular-nums"
+              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+            >
+              ⏳ {formatClock(remainingSeconds)} left
+            </div>
+          )}
+          {antiCopyMessage && (
+            <div className="text-xs text-red-300 border border-red-400/20 bg-red-400/10 rounded px-2 py-1">
+              {antiCopyMessage}
+            </div>
+          )}
+        </div>
+      </header>
+
+Why this is safe:
+
+Untimed (old) tests never touch any of the new code paths — timeLimitMinutes == null short-circuits everything.
+Auto-submit calls companion.submitFinalAnswer() directly — the exact same function your manual "SUBMIT FINAL ANSWER" button uses. No new save/scoring logic, no duplicate code path.
+The !isAiTypingRef.current guard prevents the timer from double-submitting if the student happens to click submit right as time runs out.
+sessionStorage persistence means refresh/reopen still computes the correct remaining time, per your requirement.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+'use client';
+
+import { useCallback } from 'react';
+import { useSearchParams, useRouter } from 'next/navigation';
+import { useSession } from '../context/SessionContext';
+import { buildTimeAnalytics } from '../lib/scoring';
+import { CaseStudyEvaluation } from '../types';
+import { continueCompanion, evaluateCaseStudy } from '../lib/gemini';
+import {
+  createSubmission,
+  hasStudentAlreadySubmitted,
+  normalizeStudentName,
+} from '../lib/testPortal';
+
+export interface CompanionReturn {
+  startCompanion: () => void;
+  sendToCompanion: (message: string) => Promise<{ reply: string }>;
+  submitFinalAnswer: (answer: string) => Promise<void>;
+}
+
+export function useCompanion(): CompanionReturn {
+  const { session, addMessage, toggleCompanion, finaliseSession } = useSession();
+  const searchParams = useSearchParams();
+  const router = useRouter();
+
+  const isTestMode = searchParams.get('mode') === 'test';
+
+  const startCompanion = useCallback(() => {
+    if (!session) return;
+    toggleCompanion(true);
+    addMessage({
+      role: 'system',
+      content:
+        'Before I can help, walk me through what this code does and where you think the data flows. Read it carefully first.',
+      phase: 'case_study',
+      isCompanionMsg: true,
+    });
+  }, [session, addMessage, toggleCompanion]);
+
+  const sendToCompanion = useCallback(
+    async (message: string) => {
+      if (!session) throw new Error('No session');
+
+      addMessage({ role: 'user', content: message, phase: 'case_study', isCompanionMsg: true });
+
+      const companionHistory = session.messages
+        .filter((m) => m.isCompanionMsg && m.role !== 'system')
+        .map((m) => ({ role: m.role as 'ai' | 'user', content: m.content }));
+
+      const result = await continueCompanion(session.generatedCode, session.language, companionHistory, message);
+
+      addMessage({ role: 'ai', content: result.reply, phase: 'case_study', isCompanionMsg: true });
+
+      return { reply: result.reply };
+    },
+    [session, addMessage],
+  );
+
+  const submitFinalAnswer = useCallback(
+    async (answer: string) => {
+      if (!session) throw new Error('No session');
+
+      addMessage({ role: 'user', content: answer, phase: 'case_study', isFinalAnswer: true });
+
+      const companionTranscript = session.messages
+        .filter((m) => m.isCompanionMsg && m.role !== 'system')
+        .map((m) => ({ role: m.role as 'ai' | 'user', content: m.content }));
+
+      const result = await evaluateCaseStudy(
+        session.generatedCode,
+        session.language,
+        session.caseStudyQuestion,
+        companionTranscript,
+        answer,
+      );
+
+      const understandingScore = Math.max(0, Math.min(10, result.understandingScore));
+      const bugIdScore = Math.max(0, Math.min(10, result.bugIdScore));
+      const debugQualityScore = Math.max(0, Math.min(10, result.debugQualityScore));
+
+      const evaluation: CaseStudyEvaluation = {
+        understandingScore,
+        bugIdScore,
+        debugQualityScore,
+        totalScore: understandingScore + bugIdScore + debugQualityScore,
+        strengths: result.strengths,
+        weaknesses: result.weaknesses,
+        expertAnswer: result.expertAnswer,
+        companionGateRespected: result.companionGateRespected,
+        companionTranscriptSummary: result.companionTranscriptSummary,
+      };
+
+      finaliseSession(evaluation, buildTimeAnalytics(session.messages, session.startTime, Date.now()));
+
+      if (isTestMode) {
+        const raw = sessionStorage.getItem('test_portal_student');
+        if (!raw) throw new Error('Missing test session details.');
+
+        const parsed = JSON.parse(raw) as { studentName: string; testCode: string; startedAt?: string };
+        const studentName = (parsed.studentName || '').trim();
+        const testCode = (parsed.testCode || '').trim();
+
+        if (!studentName || !testCode) throw new Error('Missing student/test identity.');
+
+        const duplicate = await hasStudentAlreadySubmitted(testCode, studentName);
+        if (duplicate) throw new Error('You have already submitted this test.');
+
+        await createSubmission({
+          test_code: testCode,
+          student_name: studentName,
+          student_name_normalized: normalizeStudentName(studentName),
+          started_at: parsed.startedAt ?? null,
+          ended_at: new Date().toISOString(),
+          understanding_score: understandingScore,
+          bug_id_score: bugIdScore,
+          debug_quality_score: debugQualityScore,
+          total_score: evaluation.totalScore,
+          evaluation,
+          messages: session.messages,
+        });
+
+        router.push('/test-portal/thank-you');
+      }
+    },
+    [session, addMessage, finaliseSession, isTestMode, router],
+  );
+
+  return { startCompanion, sendToCompanion, submitFinalAnswer };
+}

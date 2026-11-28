@@ -1,0 +1,8 @@
+{
+  "name": "AI Mock Interviewer",
+  "description": "An AI-powered web application to conduct mock interviews for various professional fields. The AI asks practical questions, provides a tough evaluation, and delivers a detailed performance analysis with a rating out of 10.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ]
+}

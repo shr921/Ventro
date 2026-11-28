@@ -1,0 +1,1131 @@
+# PROMPT FORGE — Product Requirements Document (PRD)
+### Version 1.0 | June 2026 | Prompt Engineering Practice Platform
+
+---
+
+## TABLE OF CONTENTS
+
+1. [Product Overview](#1-product-overview)
+2. [Tech Stack & Architecture](#2-tech-stack--architecture)
+3. [User Journey & Flow](#3-user-journey--flow)
+4. [App Router — app.tsx](#4-app-router--apptsx)
+5. [Page 1 — interface.tsx (Landing Page)](#5-page-1--interfacetsx-landing-page)
+6. [Page 2 — login.tsx (Auth Page)](#6-page-2--logintsx-auth-page)
+7. [Page 3 — frontpage.tsx (Student Dashboard)](#7-page-3--frontpagetsx-student-dashboard)
+8. [Page 4 — practicepage.tsx (Practice Arena)](#8-page-4--practicepagettsx-practice-arena)
+9. [Page 5 — recordpage.tsx (Progress Records)](#9-page-5--recordpagetsx-progress-records)
+10. [Page 6 — aipage.tsx (AI Examiner Engine)](#10-page-6--aipagetsx-ai-examiner-engine)
+11. [State Management Blueprint](#11-state-management-blueprint)
+12. [Database Schema](#12-database-schema)
+13. [API Endpoint Specs](#13-api-endpoint-specs)
+14. [Critical Edge Cases](#14-critical-edge-cases)
+15. [Acceptance Criteria (Gherkin)](#15-acceptance-criteria-gherkin)
+16. [Component Tree Diagram](#16-component-tree-diagram)
+
+---
+
+## 1. PRODUCT OVERVIEW
+
+### 1.1 Product Name
+**Prompt Forge** — *A New Way to Practice*
+
+### 1.2 Vision Statement
+Prompt Forge is an AI-powered, interactive coding interview simulator designed specifically for students learning **Prompt Engineering**. It places the student inside a real-world technical interview environment where an AI examiner tests their ability to understand code, identify errors, and debug — simulating real-world prompting scenarios.
+
+### 1.3 Problem Being Solved
+Students learning prompt engineering have no structured, gamified way to practice writing prompts in response to real coding challenges. Prompt Forge fills that gap by acting as a rigorous AI examiner that scores, tracks, and improves the student's prompting ability over time.
+
+### 1.4 Target User
+- Computer science students (Beginner → Intermediate)
+- Self-learners studying Python, JavaScript, Java, or C++
+- Prompt engineering enthusiasts
+
+### 1.5 Core Value Proposition
+| Feature | Benefit |
+|---|---|
+| AI Examiner | Simulates real interview pressure |
+| 3-Stage Challenge | Tests explanation → error finding → debugging |
+| Scoring System | Objective out-of-10 feedback per task |
+| Progress Tracking | Weakness/Strength maps for smart revision |
+| Language Selection | Multi-language coding coverage |
+
+---
+
+## 2. TECH STACK & ARCHITECTURE
+
+### 2.1 Frontend
+```
+Framework   :  React 18 + TypeScript
+Routing     :  React Router v6 (or Next.js App Router)
+Styling     :  Tailwind CSS + custom CSS variables
+State       :  Zustand (global) + React useState (local)
+Animations  :  Framer Motion
+Icons       :  Lucide React
+```
+
+### 2.2 Backend / AI
+```
+AI Layer    :  Anthropic Claude API (claude-sonnet-4-20250514)
+Auth        :  Firebase Auth (email/password) OR Supabase Auth
+Database    :  Supabase PostgreSQL (user records, sessions, scores)
+Storage     :  localStorage (session cache) + Supabase (persistent)
+```
+
+### 2.3 Project File Structure
+```
+/src
+  ├── app.tsx                  ← MASTER ROUTER & WORKFLOW CONTROLLER
+  ├── pages/
+  │   ├── interface.tsx        ← Landing Page (public)
+  │   ├── login.tsx            ← Auth Page (signup/login)
+  │   ├── frontpage.tsx        ← Student Dashboard (protected)
+  │   ├── practicepage.tsx     ← Practice Arena (protected)
+  │   ├── recordpage.tsx       ← Progress Records (protected)
+  │   └── aipage.tsx           ← AI Examiner Engine (internal)
+  ├── components/
+  │   ├── Navbar.tsx
+  │   ├── ProtectedRoute.tsx
+  │   ├── ScoreCard.tsx
+  │   ├── CodePanel.tsx
+  │   ├── ChatPanel.tsx
+  │   ├── Timer.tsx
+  │   └── LanguageSelector.tsx
+  ├── store/
+  │   ├── authStore.ts         ← User auth state (Zustand)
+  │   ├── practiceStore.ts     ← Session state (Zustand)
+  │   └── recordStore.ts       ← Progress data (Zustand)
+  ├── hooks/
+  │   ├── useAuth.ts
+  │   ├── useAI.ts
+  │   └── useTimer.ts
+  ├── lib/
+  │   ├── supabase.ts
+  │   ├── claudeApi.ts         ← AI API wrapper
+  │   └── scoring.ts           ← Scoring logic
+  └── types/
+      └── index.ts             ← All TypeScript interfaces
+```
+
+---
+
+## 3. USER JOURNEY & FLOW
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        USER JOURNEY MAP                         │
+└─────────────────────────────────────────────────────────────────┘
+
+[Student Opens URL]
+        │
+        ▼
+[interface.tsx] ← Landing Page
+  - Sees "PROMPT FORGE" navbar
+  - Sees graduation cap + tagline
+  - Sees "PRACTICE" button
+        │
+        ▼ (clicks PRACTICE)
+        │
+   ┌────┴─────────────────────────────┐
+   │  Is user logged in? (authStore)  │
+   └────┬─────────────────────────────┘
+        │
+    NO  │                   YES
+        ▼                    ▼
+  [login.tsx]         [frontpage.tsx]
+  Sign Up / Login
+        │
+        ▼ (account created / logged in)
+  [frontpage.tsx] ← Student Dashboard
+  - Hello, Username
+  - Select Language (Python/JS/Java/C++)
+  - View Stats: Levels, Strengths, Weaknesses
+  - View Tips Panel
+  - Click "Practice" button
+        │
+        ▼
+  [practicepage.tsx] ← Practice Arena
+  - Code Panel (left)
+  - Interview Panel (right)
+  - Timer starts
+  - 3-Stage Challenge:
+      Stage 1: Explain this code (Interview)
+      Stage 2: Find the error (AI Error Detection)
+      Stage 3: How to debug? (Debugging Task)
+  - "Next" button between stages
+  - AI grades each stage out of 10
+        │
+        ▼
+  [recordpage.tsx] ← Results + Progress Saved
+  - Session score saved to DB
+  - Weakness/Strength updated
+  - Historical sessions shown
+        │
+        ▼ (Back to Dashboard)
+  [frontpage.tsx]
+```
+
+---
+
+## 4. APP ROUTER — app.tsx
+
+### 4.1 Purpose
+`app.tsx` is the **master workflow controller**. It handles:
+- All route definitions
+- Auth-guard logic via `<ProtectedRoute />`
+- Page transition animations
+- Global state initialization
+- Conditional redirects based on auth status
+
+### 4.2 Blueprint
+
+```tsx
+// app.tsx — MASTER ROUTER
+
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { AnimatePresence } from 'framer-motion';
+import { useAuthStore } from './store/authStore';
+
+// Pages
+import InterfacePage  from './pages/interface';
+import LoginPage      from './pages/login';
+import FrontPage      from './pages/frontpage';
+import PracticePage   from './pages/practicepage';
+import RecordPage     from './pages/recordpage';
+import AIPage         from './pages/aipage';
+
+// Guard Component
+import ProtectedRoute from './components/ProtectedRoute';
+
+export default function App() {
+  const { isAuthenticated, isLoading } = useAuthStore();
+
+  if (isLoading) return <GlobalLoader />;  // Spinner during auth check
+
+  return (
+    <BrowserRouter>
+      <AnimatePresence mode="wait">  {/* Smooth page transitions */}
+        <Routes>
+
+          {/* ── PUBLIC ROUTES ── */}
+          <Route path="/"         element={<InterfacePage />} />
+          <Route path="/login"    element={
+            isAuthenticated
+              ? <Navigate to="/dashboard" replace />  // Already logged in → skip login
+              : <LoginPage />
+          } />
+
+          {/* ── PROTECTED ROUTES ── */}
+          <Route element={<ProtectedRoute />}>
+            <Route path="/dashboard"  element={<FrontPage />}    />
+            <Route path="/practice"   element={<PracticePage />} />
+            <Route path="/records"    element={<RecordPage />}   />
+            <Route path="/ai-engine"  element={<AIPage />}       />
+          </Route>
+
+          {/* ── FALLBACK ── */}
+          <Route path="*" element={<Navigate to="/" replace />} />
+
+        </Routes>
+      </AnimatePresence>
+    </BrowserRouter>
+  );
+}
+```
+
+### 4.3 Route Table
+
+| Route | Component | Auth Required | Description |
+|---|---|---|---|
+| `/` | `interface.tsx` | No | Landing page |
+| `/login` | `login.tsx` | No (redirect if authed) | Signup/Login |
+| `/dashboard` | `frontpage.tsx` | **Yes** | Student home |
+| `/practice` | `practicepage.tsx` | **Yes** | Practice arena |
+| `/records` | `recordpage.tsx` | **Yes** | Progress page |
+| `/ai-engine` | `aipage.tsx` | **Yes** | AI Examiner (internal) |
+
+### 4.4 Page Transition Config (Framer Motion)
+
+```tsx
+// Reusable page wrapper — wrap every page component with this
+export const pageVariants = {
+  initial:  { opacity: 0, y: 20 },
+  animate:  { opacity: 1, y: 0, transition: { duration: 0.4 } },
+  exit:     { opacity: 0, y: -20, transition: { duration: 0.2 } },
+};
+```
+
+### 4.5 ProtectedRoute Blueprint
+
+```tsx
+// components/ProtectedRoute.tsx
+import { Navigate, Outlet } from 'react-router-dom';
+import { useAuthStore } from '../store/authStore';
+
+export default function ProtectedRoute() {
+  const { isAuthenticated } = useAuthStore();
+  return isAuthenticated ? <Outlet /> : <Navigate to="/login" replace />;
+}
+```
+
+---
+
+## 5. PAGE 1 — interface.tsx (Landing Page)
+
+### 5.1 Purpose
+The **first impression**. Public-facing landing page. No auth required. Shows brand identity and the CTA "PRACTICE" button.
+
+### 5.2 Layout Blueprint (from wireframe)
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│  PROMPT FORGE                         LOGIN  SIGNUP  PREMIUM   │  ← Navbar
+├────────────────────────────────────────────────────────────────┤
+│                                                                │
+│  [Grom / animated background]                                  │
+│                                                                │
+│  🎓 (Graduation Icon)      │   A New Way to Practice          │
+│                             │                                  │
+│                             │   ┌──────────────────┐           │
+│                             │   │    PRACTICE       │           │  ← CTA Button
+│                             │   └──────────────────┘           │
+│                                                                │
+└────────────────────────────────────────────────────────────────┘
+```
+
+### 5.3 Component Spec
+
+| Element | Details |
+|---|---|
+| Navbar | Logo left, `LOGIN` `SIGNUP` `PREMIUM` links right |
+| Background | Animated gradient (Grom-style) using CSS keyframes |
+| Hero Left | Graduation cap SVG icon + brand tagline |
+| Hero Right | `"A New Way to Practice"` heading + `PRACTICE` button |
+| PRACTICE button | On click → check auth → route to `/login` OR `/dashboard` |
+
+### 5.4 Logic
+
+```tsx
+// interface.tsx — Core Logic
+const handlePracticeClick = () => {
+  if (isAuthenticated) {
+    navigate('/dashboard');       // Already logged in → go to dashboard
+  } else {
+    navigate('/login');           // Not logged in → go to signup/login
+  }
+};
+```
+
+### 5.5 Added Creative Elements
+- Animated typing effect: *"Master Prompt Engineering, One Challenge at a Time"*
+- Subtle particle animation in background (CSS only)
+- Stats ticker: `"1,247 students practicing today"`
+- Language badges floating: Python · JavaScript · Java · C++
+
+---
+
+## 6. PAGE 2 — login.tsx (Auth Page)
+
+### 6.1 Purpose
+Handles both **Sign Up** (new users) and **Login** (existing users). Dual-mode form with tab toggle.
+
+### 6.2 Layout Blueprint (from wireframe)
+
+```
+┌─────────────────────────────────────┐
+│           prompt forge              │  ← Logo/Brand
+│                                     │
+│  [SIGN UP] ────── [LOGIN]           │  ← Tab Toggle
+│                                     │
+│  ┌─────────────────────────────┐    │
+│  │   enter the user name       │    │  ← Full-width name field (signup only)
+│  └─────────────────────────────┘    │
+│                                     │
+│  ┌─────────────────────────────┐    │
+│  │   enter mail                │    │  ← Email input
+│  └─────────────────────────────┘    │
+│                                     │
+│  ┌─────────────────────────────┐    │
+│  │   enter pass                │    │  ← Password input (toggle visibility)
+│  └─────────────────────────────┘    │
+│                                     │
+│  ┌──────────────────────────┐       │
+│  │    CREATE ACCOUNT        │       │  ← Submit CTA (changes to LOGIN on tab)
+│  └──────────────────────────┘       │
+│                                     │
+│  Already have account? → [Login]    │  ← Mode switcher
+└─────────────────────────────────────┘
+```
+
+### 6.3 Fields Spec
+
+| Field | Type | Validation | Visible In |
+|---|---|---|---|
+| Username | text | min 3 chars, no spaces | Signup only |
+| Email | email | valid email format | Both modes |
+| Password | password | min 8 chars, 1 number | Both modes |
+| Confirm Password | password | must match password | Signup only |
+
+### 6.4 Form States & Logic
+
+```tsx
+// login.tsx — Modes
+type AuthMode = 'signup' | 'login';
+
+// On SIGNUP submit:
+// 1. Validate all fields
+// 2. Create Supabase auth user
+// 3. Insert user row in `users` table
+// 4. Set authStore.isAuthenticated = true
+// 5. Navigate to /dashboard
+
+// On LOGIN submit:
+// 1. Validate email + password
+// 2. Supabase signInWithPassword
+// 3. Set authStore user data
+// 4. Navigate to /dashboard
+```
+
+### 6.5 Error States
+
+| Error | Display |
+|---|---|
+| Email already exists | `"This email is already registered. Try logging in."` |
+| Wrong password | `"Incorrect password. Please try again."` |
+| Network failure | `"Connection error. Check your internet."` |
+| Weak password | `"Password must be at least 8 characters with 1 number."` |
+
+---
+
+## 7. PAGE 3 — frontpage.tsx (Student Dashboard)
+
+### 7.1 Purpose
+The student's **home base** after login. Shows personalized greeting, stats, tips, language selection, and the main practice CTA.
+
+### 7.2 Layout Blueprint (from wireframe)
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                     PROMPT FORGE                             │  ← Brand Header
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│  HELLO, [USERNAME] 👋                  [PRACTICE →]          │
+│                                                              │
+│  ┌─────────────────┐  ┌─────────────┐  ┌─────────────────┐  │
+│  │  📊 STATS PANEL │  │ 💡 TIPS     │  │ 🖥 LANGUAGE     │  │
+│  │                 │  │ PANEL       │  │ SELECTOR        │  │
+│  │ • Levels: 3     │  │             │  │ ┌─ Python      ─┐│  │
+│  │ • Sessions: 12  │  │ Practical   │  │ ├─ JavaScript  ─┤│  │
+│  │ • Avg Score:7.2 │  │ tips for    │  │ ├─ Java        ─┤│  │
+│  │                 │  │ improvement │  │ └─ C++         ─┘│  │
+│  │ Strengths: []   │  │             │  │                  │  │
+│  │ Weaknesses: []  │  │             │  │ [Start Practice] │  │
+│  └─────────────────┘  └─────────────┘  └─────────────────┘  │
+│                                                              │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### 7.3 Panel Specs
+
+**Left Panel — Stats Panel**
+
+| Data Point | Source |
+|---|---|
+| Levels Achieved | `recordStore.levelsAchieved` |
+| Total Sessions | `recordStore.totalSessions` |
+| Average Score | `recordStore.avgScore` |
+| Strengths List | `recordStore.strengths[]` — e.g. `["Good at error detection"]` |
+| Weaknesses List | `recordStore.weaknesses[]` — e.g. `["Debugging needs work"]` |
+
+**Middle Panel — Tips Panel**
+- AI-generated tips fetched from `aipage.tsx` based on user's weaknesses
+- Refreshes each login
+- Max 3 tips shown at once
+- Example: *"Focus on reading error stack traces before prompting the AI"*
+
+**Right Panel — Language Selector**
+
+```tsx
+const languages = ['Python', 'JavaScript', 'Java', 'C++'];
+// User selects one → stored in practiceStore.selectedLanguage
+// "Start Practice" button → navigate('/practice')
+```
+
+### 7.4 Logic Flow
+
+```tsx
+// frontpage.tsx
+useEffect(() => {
+  fetchUserRecords(user.id);   // Load from Supabase → populate recordStore
+  fetchAITips(user.weaknesses); // Get personalized tips from AI
+}, []);
+
+const handleStartPractice = () => {
+  if (!selectedLanguage) {
+    showToast("Please select a programming language first!");
+    return;
+  }
+  practiceStore.setLanguage(selectedLanguage);
+  navigate('/practice');
+};
+```
+
+---
+
+## 8. PAGE 4 — practicepage.tsx (Practice Arena)
+
+### 8.1 Purpose
+The **core practice environment**. The student faces 3 sequential AI-driven challenges on a given piece of code.
+
+### 8.2 Layout Blueprint (from wireframe)
+
+```
+┌──────────────────────────┬───────────────────────────────────┐
+│                          │  [🤖 Interview Icon]  [⏱ 05:00]  │ ← Top bar (right)
+│  📄 CODE PANEL           │  [Start Interview Button]         │
+│                          ├───────────────────────────────────┤
+│  {code block appears     │  Q[1/3]                           │ ← Question counter
+│   here for the           │                                   │
+│   student to read}       │  TASK 1: "What does this code do? │
+│                          │  Explain in detail."              │
+│                          │                                   │
+│  Language: Python        │  [AI Chat appears here]           │
+│                          │                                   │
+│                          │  ─────────────────────────────    │
+│                          │  TASK 2: "Find the error/bug"     │
+│                          │                                   │
+│                          │  ─────────────────────────────    │
+│                          │  TASK 3: "How to debug this?"     │
+│                          │                                   │
+│                          ├───────────────────────────────────┤
+│                          │  [✏️ Write your prompt here...]   │ ← User input
+│                          │                              [→]  │
+└──────────────────────────┴───────────────────────────────────┘
+```
+
+### 8.3 The 3-Stage Challenge System
+
+#### STAGE 1 — Code Interview (Explanation)
+```
+AI Prompt to Student:
+"Here is a piece of [language] code. Explain what this code does, 
+its purpose, and how it works step by step."
+
+Student writes their explanation as a prompt.
+AI evaluates clarity, accuracy, technical depth.
+Score: out of 10
+```
+
+#### STAGE 2 — Error Detection
+```
+AI reveals: "There is a bug in this code."
+AI Prompt to Student:
+"Identify what is wrong with this code. Where is the error 
+and what type of error is it?"
+
+Student writes their error analysis as a prompt.
+AI evaluates correctness of error identification.
+Score: out of 10
+```
+
+#### STAGE 3 — Debugging
+```
+AI Prompt to Student:
+"Now explain exactly how you would debug and fix this code. 
+Describe your step-by-step debugging approach."
+
+Student writes their debugging strategy as a prompt.
+AI evaluates methodology and correctness of fix.
+Score: out of 10
+```
+
+### 8.4 Stage Navigation Logic
+
+```tsx
+// practicepage.tsx — Stage machine
+type Stage = 1 | 2 | 3 | 'results';
+
+const [currentStage, setCurrentStage] = useState<Stage>(1);
+const [scores, setScores] = useState<{s1:number, s2:number, s3:number}>({
+  s1: 0, s2: 0, s3: 0
+});
+const [stageComplete, setStageComplete] = useState(false);
+
+// On submit prompt → call AI → get score
+const handleSubmitPrompt = async () => {
+  const score = await evaluateWithAI(userPrompt, currentStage, codeSnippet);
+  setScores(prev => ({ ...prev, [`s${currentStage}`]: score }));
+  setStageComplete(true); // Unlock NEXT button
+};
+
+// NEXT button → advance stage
+const handleNext = () => {
+  if (currentStage < 3) {
+    setCurrentStage(prev => (prev + 1) as Stage);
+    setStageComplete(false);
+    setUserPrompt('');
+  } else {
+    // All 3 stages done → save to recordpage → show results
+    saveSessionToDB();
+    navigate('/records');
+  }
+};
+```
+
+### 8.5 Timer Component
+
+```tsx
+// Timer counts DOWN per question
+// Default: 5 minutes per stage
+// At 0:00 → auto-submit with partial score
+// Timer pauses between stages
+
+const [timeLeft, setTimeLeft] = useState(300); // 300 seconds = 5 mins
+
+// Display: MM:SS format
+// Color: green > 2min | yellow 1-2min | red < 1min (urgent pulse animation)
+```
+
+### 8.6 Code Panel
+
+```tsx
+// Code snippet is fetched from AI based on:
+// - Selected language (from practiceStore)
+// - User's level (from recordStore)
+// - Previous weaknesses (from recordStore)
+
+// Code is displayed with syntax highlighting (react-syntax-highlighter)
+// Code has intentional bugs seeded by AI for stages 2 & 3
+```
+
+### 8.7 Scoring Display (Post-Each-Stage)
+
+```tsx
+// ScoreCard component shows after each stage:
+// ┌─────────────────────────┐
+// │  Stage 1 Score: 7 / 10  │
+// │  ████████░░ 70%          │
+// │  "Good explanation but  │
+// │  missed the recursion   │
+// │  detail." — AI Feedback │
+// └─────────────────────────┘
+```
+
+### 8.8 Question Number Display (Top Left)
+
+```
+Q [1] of [3]   ●──○──○   Stage: Code Interview
+```
+
+---
+
+## 9. PAGE 5 — recordpage.tsx (Progress Records)
+
+### 9.1 Purpose
+Stores, displays, and analyzes all past practice sessions. Auto-updates after every session. Powers the Stats Panel on frontpage.tsx.
+
+### 9.2 Layout Blueprint
+
+```
+┌──────────────────────────────────────────────────────┐
+│               YOUR PROGRESS RECORDS                  │
+│                                                      │
+│  Overall Score: 7.3/10  |  Sessions: 14  |  Lvl: 4  │
+│                                                      │
+│  STRENGTHS              │  WEAKNESSES                │
+│  ✅ Error detection     │  ⚠️  Debugging strategy    │
+│  ✅ Code explanation    │  ⚠️  C++ syntax knowledge  │
+│                                                      │
+│  ─────────────────────────────────────────────────   │
+│  PAST SESSIONS                                       │
+│                                                      │
+│  Date         Lang   Stage1  Stage2  Stage3  Total   │
+│  2026-06-01   Python   8      6       7      21/30   │
+│  2026-05-31   JS       9      5       6      20/30   │
+│  ...                                                 │
+└──────────────────────────────────────────────────────┘
+```
+
+### 9.3 Data Structure
+
+```ts
+// types/index.ts
+
+interface PracticeSession {
+  id: string;
+  userId: string;
+  language: 'python' | 'javascript' | 'java' | 'cpp';
+  date: string;                    // ISO date
+  stage1Score: number;             // out of 10
+  stage2Score: number;
+  stage3Score: number;
+  totalScore: number;              // stage1+stage2+stage3 out of 30
+  codeSnippetId: string;
+  timeTaken: number;               // seconds
+  aiFeedback: {
+    stage1: string;
+    stage2: string;
+    stage3: string;
+  };
+}
+
+interface UserRecord {
+  userId: string;
+  levelsAchieved: number;
+  totalSessions: number;
+  avgScore: number;
+  strengths: string[];
+  weaknesses: string[];
+  sessions: PracticeSession[];
+}
+```
+
+### 9.4 Level System
+
+| Level | Total Sessions | Avg Score |
+|---|---|---|
+| Beginner (Lvl 1) | 0–5 | Any |
+| Apprentice (Lvl 2) | 6–15 | > 5/10 |
+| Practitioner (Lvl 3) | 16–30 | > 6/10 |
+| Expert (Lvl 4) | 31–50 | > 7/10 |
+| Prompt Master (Lvl 5) | 51+ | > 8/10 |
+
+### 9.5 Auto-Analysis Logic
+
+```ts
+// recordpage.tsx — auto-detect strengths/weaknesses
+// Run after each session save
+
+const analyzeRecord = (sessions: PracticeSession[]) => {
+  const avgStage1 = avg(sessions.map(s => s.stage1Score));
+  const avgStage2 = avg(sessions.map(s => s.stage2Score));
+  const avgStage3 = avg(sessions.map(s => s.stage3Score));
+
+  const strengths = [];
+  const weaknesses = [];
+
+  if (avgStage1 >= 7) strengths.push("Code Explanation");
+  else weaknesses.push("Code Explanation needs work");
+
+  if (avgStage2 >= 7) strengths.push("Error Detection");
+  else weaknesses.push("Error Detection needs work");
+
+  if (avgStage3 >= 7) strengths.push("Debugging Strategy");
+  else weaknesses.push("Debugging Strategy needs work");
+
+  return { strengths, weaknesses };
+};
+```
+
+---
+
+## 10. PAGE 6 — aipage.tsx (AI Examiner Engine)
+
+### 10.1 Purpose
+`aipage.tsx` is the **internal AI brain** of Prompt Forge. It is not a visible page to the student — it's a service module that:
+- Generates code challenges
+- Evaluates student prompt responses
+- Provides scored feedback
+- Generates personalized tips
+
+### 10.2 AI System Prompt
+
+```
+You are FORGE-AI, an elite, relentless Technical Examiner for 
+Prompt Forge — a platform where students practice Prompt Engineering 
+through coding challenges.
+
+YOUR ROLE:
+1. Generate buggy code snippets in the specified language at the 
+   appropriate difficulty level for the student.
+2. Evaluate the student's written prompts for 3 tasks:
+   - TASK 1 (Code Interview): Did they accurately explain the code? 
+     Score 1-10 based on: accuracy (4pts), detail (3pts), clarity (3pts)
+   - TASK 2 (Error Detection): Did they find the right bug? 
+     Score 1-10 based on: correct identification (6pts), 
+     bug type named (2pts), location specified (2pts)
+   - TASK 3 (Debugging): Is their debugging approach correct? 
+     Score 1-10 based on: fix correctness (5pts), 
+     methodology (3pts), explanation (2pts)
+3. Return structured JSON ONLY:
+   {
+     "score": <number 1-10>,
+     "feedback": "<2-3 sentence specific feedback>",
+     "hint": "<optional hint if score < 5>"
+   }
+
+STRICT RULES:
+- Never reveal the bug before Task 2
+- Be encouraging but honest
+- Scale difficulty to student's level
+- Always respond in JSON format
+```
+
+### 10.3 API Call Functions
+
+```ts
+// lib/claudeApi.ts
+
+// 1. Generate code challenge
+export async function generateCodeChallenge(language: string, level: number) {
+  const prompt = `Generate a ${language} code snippet for a Level ${level} student.
+  The code should have exactly ONE intentional bug. 
+  Return JSON: { "code": "...", "bugDescription": "..." (hidden from student) }`;
+  
+  return await callClaudeAPI(prompt);
+}
+
+// 2. Evaluate student response per stage
+export async function evaluateStudentPrompt(
+  stage: 1 | 2 | 3,
+  studentPrompt: string,
+  codeSnippet: string,
+  language: string
+) {
+  const stageContext = {
+    1: "code explanation task",
+    2: "error/bug identification task",
+    3: "debugging strategy task"
+  };
+  
+  const prompt = `Evaluate this student response for the ${stageContext[stage]}.
+  Code: ${codeSnippet}
+  Student Response: ${studentPrompt}
+  Return JSON with score and feedback only.`;
+  
+  return await callClaudeAPI(prompt);
+}
+
+// 3. Generate tips based on weaknesses
+export async function generatePersonalizedTips(weaknesses: string[]) {
+  const prompt = `A student has these weaknesses: ${weaknesses.join(', ')}.
+  Give 3 short, actionable practice tips for improving prompt engineering skills.
+  Return JSON: { "tips": ["tip1", "tip2", "tip3"] }`;
+  
+  return await callClaudeAPI(prompt);
+}
+```
+
+---
+
+## 11. STATE MANAGEMENT BLUEPRINT
+
+### 11.1 Auth Store (Zustand)
+
+```ts
+// store/authStore.ts
+interface AuthState {
+  isAuthenticated: boolean;
+  isLoading: boolean;
+  user: {
+    id: string;
+    username: string;
+    email: string;
+  } | null;
+  login: (email: string, password: string) => Promise<void>;
+  signup: (name: string, email: string, password: string) => Promise<void>;
+  logout: () => void;
+}
+```
+
+### 11.2 Practice Store (Zustand)
+
+```ts
+// store/practiceStore.ts
+interface PracticeState {
+  selectedLanguage: string | null;
+  currentStage: 1 | 2 | 3;
+  currentCode: string;
+  userPrompts: { s1: string; s2: string; s3: string };
+  scores: { s1: number; s2: number; s3: number };
+  feedback: { s1: string; s2: string; s3: string };
+  timer: number;
+  sessionId: string | null;
+  setLanguage: (lang: string) => void;
+  submitPrompt: (prompt: string) => void;
+  nextStage: () => void;
+  resetSession: () => void;
+}
+```
+
+### 11.3 Record Store (Zustand)
+
+```ts
+// store/recordStore.ts
+interface RecordState {
+  sessions: PracticeSession[];
+  levelsAchieved: number;
+  totalSessions: number;
+  avgScore: number;
+  strengths: string[];
+  weaknesses: string[];
+  fetchRecords: (userId: string) => Promise<void>;
+  addSession: (session: PracticeSession) => void;
+}
+```
+
+---
+
+## 12. DATABASE SCHEMA
+
+```sql
+-- Users Table
+CREATE TABLE users (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  username    VARCHAR(50) UNIQUE NOT NULL,
+  email       VARCHAR(255) UNIQUE NOT NULL,
+  created_at  TIMESTAMP DEFAULT NOW(),
+  level       INTEGER DEFAULT 1,
+  total_sessions INTEGER DEFAULT 0,
+  avg_score   DECIMAL(4,2) DEFAULT 0.00
+);
+
+-- Sessions Table  
+CREATE TABLE practice_sessions (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id         UUID REFERENCES users(id) ON DELETE CASCADE,
+  language        VARCHAR(20) NOT NULL,  -- 'python'|'javascript'|'java'|'cpp'
+  code_snippet    TEXT NOT NULL,
+  stage1_score    INTEGER CHECK (stage1_score BETWEEN 0 AND 10),
+  stage2_score    INTEGER CHECK (stage2_score BETWEEN 0 AND 10),
+  stage3_score    INTEGER CHECK (stage3_score BETWEEN 0 AND 10),
+  total_score     INTEGER GENERATED ALWAYS AS (stage1_score + stage2_score + stage3_score) STORED,
+  stage1_prompt   TEXT,                  -- student's written prompt
+  stage2_prompt   TEXT,
+  stage3_prompt   TEXT,
+  ai_feedback_s1  TEXT,
+  ai_feedback_s2  TEXT,
+  ai_feedback_s3  TEXT,
+  time_taken      INTEGER,               -- seconds
+  completed_at    TIMESTAMP DEFAULT NOW()
+);
+
+-- User Progress Table
+CREATE TABLE user_progress (
+  user_id     UUID PRIMARY KEY REFERENCES users(id),
+  strengths   TEXT[],                    -- array of strength tags
+  weaknesses  TEXT[],                    -- array of weakness tags
+  updated_at  TIMESTAMP DEFAULT NOW()
+);
+```
+
+---
+
+## 13. API ENDPOINT SPECS
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| POST | `/api/auth/signup` | No | Create new user account |
+| POST | `/api/auth/login` | No | Authenticate user |
+| POST | `/api/auth/logout` | Yes | Invalidate session |
+| GET | `/api/user/:id` | Yes | Get user profile |
+| GET | `/api/records/:userId` | Yes | Get all session records |
+| POST | `/api/records` | Yes | Save a new session |
+| GET | `/api/practice/code` | Yes | Fetch code challenge from AI |
+| POST | `/api/practice/evaluate` | Yes | Send student prompt → AI evaluation |
+| GET | `/api/tips/:userId` | Yes | Get personalized AI tips |
+
+---
+
+## 14. CRITICAL EDGE CASES
+
+### Edge Case 1 — User Abandons Practice Mid-Session
+```
+Scenario: Student closes tab after Stage 1, before Stage 3 complete.
+Handle: Auto-save partial session every stage to localStorage.
+On return: Resume from last completed stage OR discard and restart.
+Show: "You have an incomplete session. Resume?" modal.
+```
+
+### Edge Case 2 — AI API Timeout During Evaluation
+```
+Scenario: Claude API takes > 10s or fails.
+Handle: Show "AI is thinking..." with timeout of 15s.
+Fallback: Retry once. If fails again → "AI unavailable, score pending."
+Store: Partial session, mark evaluation as PENDING in DB.
+```
+
+### Edge Case 3 — Student Submits Empty Prompt
+```
+Scenario: User clicks submit without typing anything.
+Handle: Block submission. Show: "You must write a prompt before submitting."
+Timer: Continues counting even if empty submission blocked.
+```
+
+### Edge Case 4 — Timer Hits Zero Before Stage Complete
+```
+Scenario: Student runs out of 5 minutes on a stage.
+Handle: Auto-submit whatever the student has typed (even partial).
+Score: AI evaluates partial answer, likely lower score.
+Advance: Force move to next stage with 0 if nothing typed.
+Show: "Time's up! Moving to next challenge." toast.
+```
+
+### Edge Case 5 — Duplicate Account Creation
+```
+Scenario: User tries to sign up with email already in system.
+Handle: Supabase Auth returns email_exists error.
+Show: "This email is registered. Try logging in instead." 
+Action: Show LOGIN tab with email pre-filled.
+```
+
+---
+
+## 15. ACCEPTANCE CRITERIA (GHERKIN FORMAT)
+
+### AC-01: Landing Page Practice Button
+```gherkin
+Feature: Practice Button Navigation
+  Scenario: Guest user clicks PRACTICE
+    Given the user is not authenticated
+    When they click the PRACTICE button on interface.tsx
+    Then they are redirected to /login
+    And the signup tab is active by default
+
+  Scenario: Logged-in user clicks PRACTICE  
+    Given the user is already authenticated
+    When they click the PRACTICE button
+    Then they are redirected to /dashboard
+    And their username is displayed
+```
+
+### AC-02: Account Creation
+```gherkin
+Feature: User Signup
+  Scenario: Successful account creation
+    Given the user is on the signup form
+    When they fill in valid name, email, and password
+    And click CREATE ACCOUNT
+    Then a new account is created in the database
+    And they are redirected to /dashboard
+    And "Hello, [Username]" is displayed
+
+  Scenario: Duplicate email
+    Given the user enters an already-registered email
+    When they click CREATE ACCOUNT
+    Then an error message is shown
+    And the form is not submitted
+```
+
+### AC-03: Practice Stage Progression
+```gherkin
+Feature: 3-Stage Practice
+  Scenario: Completing Stage 1
+    Given the user is on practicepage.tsx
+    And a code snippet is loaded
+    When the user writes a prompt for Stage 1
+    And clicks Submit
+    Then the AI evaluates the response
+    And a score out of 10 is displayed
+    And the NEXT button becomes active
+
+  Scenario: Stage 3 completion
+    Given the user has completed all 3 stages
+    When they click NEXT on Stage 3
+    Then the session is saved to the database
+    And they are navigated to /records
+```
+
+### AC-04: Records Update
+```gherkin
+Feature: Session Record Saving
+  Scenario: New session saved
+    Given the user has completed a practice session
+    When the session saves to the database
+    Then their total_sessions count increments by 1
+    And their avg_score updates to include the new session
+    And strengths/weaknesses are recalculated
+```
+
+---
+
+## 16. COMPONENT TREE DIAGRAM
+
+```
+App (app.tsx)
+│
+├── interface.tsx
+│   ├── Navbar
+│   │   ├── Logo
+│   │   └── NavLinks [Login, Signup, Premium]
+│   └── HeroSection
+│       ├── GraduationIcon
+│       ├── AnimatedBackground
+│       ├── Tagline
+│       └── PracticeButton ──► (onClick) → navigate
+│
+├── login.tsx
+│   ├── BrandHeader
+│   ├── TabToggle [Signup | Login]
+│   ├── AuthForm
+│   │   ├── UsernameField (signup only)
+│   │   ├── EmailField
+│   │   ├── PasswordField
+│   │   └── SubmitButton
+│   └── ErrorMessage
+│
+├── frontpage.tsx (Protected)
+│   ├── Navbar
+│   ├── GreetingHeader
+│   ├── StatsPanel
+│   │   ├── LevelBadge
+│   │   ├── SessionCount
+│   │   ├── StrengthsList
+│   │   └── WeaknessesList
+│   ├── TipsPanel
+│   │   └── TipCard × 3
+│   ├── LanguageSelector
+│   │   └── LanguageButton × 4
+│   └── StartPracticeButton ──► navigate('/practice')
+│
+├── practicepage.tsx (Protected)
+│   ├── Navbar
+│   ├── CodePanel (left)
+│   │   └── SyntaxHighlighter
+│   └── InterviewPanel (right)
+│       ├── TopBar
+│       │   ├── InterviewIcon
+│       │   ├── StartButton
+│       │   └── Timer
+│       ├── StageIndicator (Q 1/3)
+│       ├── ChatArea
+│       │   ├── AIMessage
+│       │   ├── StudentMessage
+│       │   └── ScoreCard (post-submit)
+│       ├── PromptInput
+│       │   ├── TextArea
+│       │   └── SubmitButton
+│       └── NextButton
+│
+├── recordpage.tsx (Protected)
+│   ├── Navbar
+│   ├── OverallStats
+│   ├── StrengthWeaknessGrid
+│   └── SessionHistory
+│       └── SessionRow × N
+│
+└── aipage.tsx (Internal Service)
+    ├── generateCodeChallenge()
+    ├── evaluateStudentPrompt()
+    └── generatePersonalizedTips()
+```
+
+---
+
+## DOCUMENT METADATA
+
+| Field | Value |
+|---|---|
+| Product | Prompt Forge |
+| Version | 1.0 |
+| Date | June 2026 |
+| Author | AI-Generated PRD |
+| Status | Ready for Development |
+| Tech Stack | React + TypeScript + Supabase + Claude API |
+| Total Pages Designed | 6 (interface, login, frontpage, practice, records, aipage) |
+| Estimated Dev Time | 4–6 weeks (solo) / 2 weeks (team of 3) |
+
+---
+
+*End of PRD — Prompt Forge v1.0*
+
+i m sharing u all prd documents for project of prompting practice . named prompt forge . use grill me method and aks me restless ques until full concept is cleared to u . do not write full codes until full logics are cleared . also at end tell me all pkgs and depenedncies to install .
