@@ -1,25 +1,61 @@
-<<<<<<< HEAD
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
 
-# Run and deploy your AI Studio app
+# Ventro
 
-This contains everything you need to run your app locally.
+**AI-powered UPSC and MPSC interview preparation platform.**
 
-View your app in AI Studio: https://ai.studio/apps/drive/1G3auyTmxNbsu5uPP9zjx-c-dJkv2EP23
+Ventro conducts personalised mock interviews using candidates' Detailed Application Forms (DAF) and evaluates their interview performance through AI-powered analysis of:
+
+- Facial expressions
+- Body posture
+- Voice patterns
+- Confidence and communication skills
+
+## Features
+
+- Personalised mock interviews based on DAF documents
+- AI-powered interview evaluation
+- Analysis of non-verbal communication
+- Feedback on confidence and communication skills
 
 ## Run Locally
 
-**Prerequisites:**  Node.js
+### Prerequisites
+- Node.js
+- npm
 
+### Installation
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
-=======
-# Ventro
-AI-powered UPSC and MPSC interview preparation platform that conducts personalised mock interviews using DAF documents and analyses facial expressions, body posture, and voice patterns to evaluate candidates' confidence and communication skills.
->>>>>>> 68e6fc98c1d4d56c6f54f1a0e5e9ecaa10e1c961
+1. Clone the repository:
+
+   ```bash
+   git clone https://github.com/shr921/Ventro.git
+   ```
+
+2. Navigate to the project directory:
+
+   ```bash
+   cd Ventro
+   ```
+
+3. Install dependencies:
+
+   ```bash
+   npm install
+   ```
+
+4. Configure your environment variables in `.env.local`.
+
+5. Start the development server:
+
+   ```bash
+   npm run dev
+   ```
+
+6. Open `http://localhost:5173/` in your browser.
+
+## Tech Stack
+
+- Frontend: React, TypeScript, Vite
+- Backend: Netlify Functions
+- Database: Supabase
+- AI: Google Gemini API
